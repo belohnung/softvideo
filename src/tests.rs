@@ -97,6 +97,11 @@ fn loader_finds_the_damn_video_profiles() {
                 | vk::VideoEncodeRateControlModeFlagsKHR::VBR
         ));
         assert_eq!((h264.min_qp, h264.max_qp), (crate::encode::min_qp(), 51));
+        assert_eq!(h264.max_slice_count, 1);
+        assert_eq!(
+            h264.flags,
+            vk::VideoEncodeH264CapabilityFlagsKHR::GENERATE_PREFIX_NALU
+        );
         assert_eq!(h264.max_p_picture_l0_reference_count, 1);
         assert_eq!(h264.max_level_idc, vk::H264LevelIdc::TYPE_5_2);
     }
@@ -179,8 +184,12 @@ fn loader_finds_the_damn_video_profiles() {
     );
 }
 
+mod core;
 mod encode;
 mod h264;
+mod queues;
+mod requirements;
+mod transfer;
 mod vp9;
 
 // One compressed input and two image layers; either successive pictures or separate output and DPB

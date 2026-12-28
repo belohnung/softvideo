@@ -27,8 +27,8 @@ fn small_pictures_use_the_damn_system_decoder_when_available() -> lye::VkResult<
     if crate::vp9::supports_ten_bit() {
         assert!(matches!(decoder, Decoder::System(_)));
     }
-    assert!(decoder.decode(KEY)?.is_some());
-    assert!(decoder.decode(DELTA)?.is_some());
+    assert!(decoder.decode(KEY, 255)?.is_some());
+    assert!(decoder.decode(DELTA, 1)?.is_some());
     Ok(())
 }
 
@@ -37,11 +37,11 @@ fn a_bad_packet_discards_the_damn_vp9_references() -> lye::VkResult<()> {
     let mut corrupt = KEY.to_vec();
     corrupt[1] ^= 0x80;
     let mut decoder = Decoder::new(Layout::Nv12, EXTENT)?;
-    assert!(decoder.decode(KEY)?.is_some());
-    assert!(decoder.decode(&corrupt).is_err());
-    assert!(decoder.decode(DELTA).is_err());
-    assert!(decoder.decode(KEY)?.is_some());
-    assert!(decoder.decode(DELTA)?.is_some());
+    assert!(decoder.decode(KEY, 255)?.is_some());
+    assert!(decoder.decode(&corrupt, 1).is_err());
+    assert!(decoder.decode(DELTA, 1).is_err());
+    assert!(decoder.decode(KEY, 255)?.is_some());
+    assert!(decoder.decode(DELTA, 1)?.is_some());
     Ok(())
 }
 
@@ -289,6 +289,56 @@ fn vp9_roundtrip(key: &[u8], delta: &[u8], id: vk::VP9Profile) -> lye::VkResult<
                 assert_eq!(samples, expected);
                 assert!(padding.iter().all(|&b| b == 0xcc));
             }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_hidden_keyframe_refreshes_every_damn_slot_implicitly() -> lye::VkResult<()> {
+    let mut hidden = KEY.to_vec();
+    hidden[0] &= !0x02;
+    for mut decoder in [
+        Decoder::new(Layout::Nv12, EXTENT)?,
+        Decoder::Bundled(sk_vpx_sys::Decoder::new().unwrap()),
+    ] {
+        for packet in [&hidden[..], &[0x8f]] {
+            let Some(crate::memory::Planar::I420 { planes, .. }) = decoder.decode(packet, 0)?
+            else {
+                panic!("missing I420 picture");
+            };
+            assert_eq!(planes.map(|plane| plane[0]), [81, 90, 240]);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn vp9_returns_the_damn_hidden_intra_picture_and_preserves_other_slots() -> lye::VkResult<()> {
+    // Lossless blue frame; key header rewritten as intra-only refreshing slot 2
+    let blue = [
+        0x84, 0x89, 0x30, 0x68, 0x40, 0x80, 3, 224, 2, 236, 0, 112, 72, 56, 48, 0, 0, 0, 64, 0, 0,
+        16, 223, 255, 255, 231, 57, 64, 0, 1, 1, 255, 255, 255, 237, 145, 128, 53, 127, 255, 255,
+        198, 42, 0, 0,
+    ];
+    for mut decoder in [
+        Decoder::new(Layout::Nv12, EXTENT)?,
+        Decoder::Bundled(sk_vpx_sys::Decoder::new().unwrap()),
+    ] {
+        let red = [81, 90, 240];
+        let expected = [41, 240, 110];
+        for (packet, refresh, color) in [
+            (KEY, 255, red),
+            (&blue, 1 << 2, expected),
+            (&[0x88], 0, red),
+            (&[0x8a], 0, expected),
+        ] {
+            let Some(crate::memory::Planar::I420 { planes, .. }) =
+                decoder.decode(packet, refresh)?
+            else {
+                panic!("missing I420 picture");
+            };
+            assert_eq!(planes.map(|plane| plane[0]), color);
         }
     }
     Ok(())

@@ -58,6 +58,8 @@ jobs:
           export VK_DRIVER_FILES="$PWD/../softvideo.json"
           python3 -B -m unittest discover -s packaging
           cargo test --frozen --release
+          SOFTVIDEO_QUEUES=compat cargo test --frozen --release tests::queues
+          SOFTVIDEO_QUEUES=unknown cargo test --frozen --release tests::queues
           vulkaninfo --show-video-props > target/profiles.txt
           grep -F 'Softvideo (CPU)' target/profiles.txt
           grep -Fx 'Video Profiles: count = 8' target/profiles.txt
@@ -98,6 +100,7 @@ jobs:
           export CARGO_HOME="$XDG_RUNTIME_DIR/cargo"
           source packaging/build-env.sh
           cargo test --frozen --release --features openh264-source
+          SOFTVIDEO_QUEUES=compat cargo test --frozen --release --features openh264-source
           cargo build --frozen --release --features openh264-source
           VK_DRIVER_FILES="$PWD/softvideo-release.json" vulkaninfo --show-video-props > target/profiles.txt
           grep -Fx 'Video Profiles: count = 12' target/profiles.txt

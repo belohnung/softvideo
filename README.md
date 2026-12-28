@@ -1,8 +1,10 @@
 # Softvideo
 
+WARNING: I DO NOT KNOW WHAT IM DOING
+
 Softvideo is a Rust implementation of Vulkan Video that runs on a CPU. Use it to test H.264 encoding, H.264 decoding and VP9 decoding on Linux without a GPU. The Vulkan loader opens Softvideo as an installable client driver (ICD). No graphics driver or running display server is required.
 
-**Experimental.** Softvideo implements the Vulkan 1.3 calls needed for video and transfers. It reports graphics and compute queue flags for compatibility with video clients, but has no draw, shader dispatch, presentation or window-system support. It is not a conformant Vulkan implementation. Select it per process instead of installing it as your system driver.
+**Experimental.** Softvideo supports Vulkan 1.3 video and transfer operations. It has no graphics, compute, presentation or window-system support. It has not passed Vulkan conformance testing. Select it per process instead of installing it as your system driver.
 
 ## Linux x86-64 download
 
@@ -76,6 +78,18 @@ For an offline encoder build, run `cargo build --locked --release --features ope
 
 To run a client, replace `vulkaninfo --summary` with its command. The release manifest resolves `./target/release/libsoftvideo.so` relative to the manifest. For a debug build, use `cargo build --locked` and `softvideo.json`. If you override Cargo's target directory, point `library_path` in a copy of the manifest at the resulting library.
 
+## Queue selection
+
+By default, Softvideo exposes one transfer queue family, one decode family and, when OpenH264 is available, one encode family. Each family has one queue. The video queues also handle transfers. Select a family by its queue flags and video codec operations instead of a fixed index.
+
+Some video clients, including existing Pinniped builds, require graphics and compute flags during device selection. For their video-only paths, set `SOFTVIDEO_QUEUES=compat` before starting the process. For example, from a release build in the repository:
+
+```sh
+SOFTVIDEO_QUEUES=compat VK_DRIVER_FILES="$PWD/softvideo-release.json" vulkaninfo --show-video-props
+```
+
+This mode advertises a graphics/compute/transfer family and a compute/transfer family in place of the transfer family. It cannot run shaders. Leave the variable unset for applications that select video queues directly.
+
 ## Video profiles
 
 | Operation | Profile | Picture layout | Vulkan image |
@@ -118,7 +132,7 @@ Use even-sized, optimally tiled images and transfer the two planes separately. P
 
 P010 stores each 10-bit sample in the high bits of a 16-bit component. Start each stream with a keyframe. Decode output can share the decoded picture buffer (DPB) image or use a distinct image. The codecs track their own references, so arbitrary rebinding of reference pictures is unsupported.
 
-Queue submissions execute synchronously. Fences, timeline semaphores and video queries report completion to the host. A queue wait must refer to an already signalled value. Each session allocates its own codec workspace and reports zero application-side session memory bindings.
+Softvideo executes ready work on the calling thread, in submission order per queue. A submission can wait for a future timeline semaphore value while other queues make progress. Use a fence or a timeline semaphore to check completion before reusing resources. Each session allocates its own codec workspace and reports zero application-side session memory bindings.
 
 ## Development
 
@@ -129,10 +143,13 @@ cargo fmt --all --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 cargo test --locked --features openh264-source
+SOFTVIDEO_QUEUES=compat cargo test --locked
 python3 -B -m unittest discover -s packaging
 ```
 
-The loader tests cover profile discovery, encode extensions and session headers, interlaced H.264 output and reference images, and VP9 decoding and recovery. The encoder unit tests use the active backend or, for decode-only installations, the source-built codec from the test dependencies. The installer tests use Python 3.11 or later and run offline. The VP9 tests check every output sample and row padding in both planes. Without high-bit-depth libvpx, the P010 test checks that profile discovery rejects the request. The H.264 fixtures in `src/decode_h264/` are synthetic 64×64 sequences generated with FFmpeg and libx264. The generation settings and expected samples are in [the decoder tests](src/decode_h264/tests.rs).
+The loader tests cover queue selection, transfer commands, queries, synchronization, profile discovery, session headers, interlaced H.264 output and VP9 decoding and recovery. The encoder unit tests use the active backend or, for decode-only installations, the source-built codec from the test dependencies. The installer tests use Python 3.11 or later and run offline. The VP9 tests check every output sample and row padding in both planes. Without high-bit-depth libvpx, the P010 test checks that profile discovery rejects the request. The H.264 fixtures in `src/decode_h264/` are synthetic 64×64 sequences generated with FFmpeg and libx264. The generation settings and expected samples are in [the decoder tests](src/decode_h264/tests.rs).
+
+The [Khronos Vulkan Conformance Test Suite (CTS) 1.4.7.2](https://github.com/KhronosGroup/VK-GL-CTS/tree/vulkan-cts-1.4.7.2/external/vulkancts) requires a compute queue when it initializes the default device, even for video tests. Use `SOFTVIDEO_QUEUES=compat` for diagnostics only. A run in this mode cannot establish conformance for the default driver.
 
 To build the download from a checkout on Fedora 45, install `rust-src`, `python3`, `tar`, `gzip` and `findutils` alongside the build tools, then run `bash packaging/bundle.sh`. The archive goes into `target/dist/`. Packaging uses Fedora's Rust and GCC notices. Review the license choices and any native subcomponents when updating dependencies.
 

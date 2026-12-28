@@ -1,17 +1,32 @@
 //! Device discovery; dispatchable children live as long as their parent
 
+pub(crate) mod base;
+mod families;
+mod features;
+pub(crate) mod private;
+pub(crate) use features::{features, features2};
+
 use crate::abi::{Allocator, Dispatch, Object, array, enumerate, fill};
 use crate::encode;
 use crate::profile::{self, Layout, Profile};
-use crate::sync::Wake;
-use lye::{Handle, khr, vk};
+use crate::sync::{IdleScope, Queue, Wake};
+use families::MAX_FAMILIES;
+pub(crate) use families::{queues, queues2, supports};
+use lye::{Handle, ext, khr, vk};
 use std::{ffi::CStr, sync::Arc};
 
 impl Object for vk::Instance {
     type Data = Dispatch<Dispatch<()>>;
 }
+pub struct Device {
+    pub(crate) wake: Arc<Wake>,
+    pub(crate) extensions: Vec<&'static CStr>,
+    private: private::Store,
+    queues: [Dispatch<Queue>; MAX_FAMILIES],
+}
+
 impl Object for vk::Device {
-    type Data = Dispatch<[Dispatch<Arc<Wake>>; MAX_FAMILIES]>;
+    type Data = Dispatch<Device>;
 }
 
 pub unsafe extern "system" fn version(out: *mut u32) -> vk::Result {
@@ -29,10 +44,13 @@ pub unsafe extern "system" fn instance_extensions(
 }
 
 pub unsafe extern "system" fn create_instance(
-    _: *const vk::InstanceCreateInfo,
+    info: *const vk::InstanceCreateInfo,
     _: Allocator,
     out: *mut vk::Instance,
 ) -> vk::Result {
+    if unsafe { (*info).enabled_extension_count } != 0 {
+        return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
+    }
     unsafe { out.write(vk::Instance::allocate(Dispatch::new(Dispatch::new(())))) };
     vk::Result::SUCCESS
 }
@@ -81,8 +99,12 @@ pub unsafe extern "system" fn properties(
         .max_image_array_layers(profile::MAX_LAYERS)
         .max_memory_allocation_count(4096)
         .min_memory_map_alignment(64)
+        .min_texel_buffer_offset_alignment(1)
+        .min_uniform_buffer_offset_alignment(1)
+        .min_storage_buffer_offset_alignment(1)
         .non_coherent_atom_size(1)
         .buffer_image_granularity(1)
+        .timestamp_period(1.0)
         .optimal_buffer_copy_offset_alignment(1)
         .optimal_buffer_copy_row_pitch_alignment(1);
     let props = vk::PhysicalDeviceProperties::default()
@@ -106,9 +128,82 @@ pub unsafe extern "system" fn properties2(
         .unwrap();
     unsafe {
         properties(pd, &raw mut (*out).properties);
-        fill((*out).p_next, driver);
+        let chain = (*out).p_next;
+        let alignment = (*out).properties.limits.min_texel_buffer_offset_alignment;
+        let ids = vk::PhysicalDeviceIDProperties::default()
+            .device_uuid(*b"softvideo-cpu-01")
+            .driver_uuid(*b"softvideo-0.1.0\0");
+        fill(chain, ids);
+        // Clear unsupported feature limits in the individual core property structures
+        fill(chain, vk::PhysicalDeviceMultiviewProperties::default());
+        fill(chain, vk::PhysicalDevicePointClippingProperties::default());
         fill(
-            (*out).p_next,
+            chain,
+            vk::PhysicalDeviceProtectedMemoryProperties::default(),
+        );
+        fill(chain, vk::PhysicalDeviceSubgroupProperties::default());
+        fill(chain, vk::PhysicalDeviceFloatControlsProperties::default());
+        fill(
+            chain,
+            vk::PhysicalDeviceDescriptorIndexingProperties::default(),
+        );
+        fill(
+            chain,
+            vk::PhysicalDeviceDepthStencilResolveProperties::default(),
+        );
+        fill(
+            chain,
+            vk::PhysicalDeviceSamplerFilterMinmaxProperties::default(),
+        );
+        fill(
+            chain,
+            vk::PhysicalDeviceInlineUniformBlockProperties::default(),
+        );
+        fill(
+            chain,
+            vk::PhysicalDeviceSubgroupSizeControlProperties::default(),
+        );
+        fill(
+            chain,
+            vk::PhysicalDeviceTexelBufferAlignmentProperties::default()
+                .storage_texel_buffer_offset_alignment_bytes(alignment)
+                .uniform_texel_buffer_offset_alignment_bytes(alignment),
+        );
+        fill(
+            chain,
+            vk::PhysicalDeviceShaderIntegerDotProductProperties::default(),
+        );
+        fill(
+            chain,
+            vk::PhysicalDeviceMaintenance3Properties::default()
+                .max_memory_allocation_size(HEAP_SIZE),
+        );
+        fill(
+            chain,
+            vk::PhysicalDeviceVulkan11Properties::default()
+                .device_uuid(ids.device_uuid)
+                .driver_uuid(ids.driver_uuid)
+                .max_memory_allocation_size(HEAP_SIZE),
+        );
+        fill(chain, driver);
+        fill(
+            chain,
+            vk::PhysicalDeviceTimelineSemaphoreProperties::default()
+                .max_timeline_semaphore_value_difference(u64::MAX),
+        );
+        fill(
+            chain,
+            vk::PhysicalDeviceVulkan13Properties::default()
+                .storage_texel_buffer_offset_alignment_bytes(alignment)
+                .uniform_texel_buffer_offset_alignment_bytes(alignment)
+                .max_buffer_size(HEAP_SIZE),
+        );
+        fill(
+            chain,
+            vk::PhysicalDeviceMaintenance4Properties::default().max_buffer_size(HEAP_SIZE),
+        );
+        fill(
+            chain,
             vk::PhysicalDeviceVulkan12Properties {
                 driver_name: driver.driver_name,
                 driver_info: driver.driver_info,
@@ -119,48 +214,7 @@ pub unsafe extern "system" fn properties2(
     }
 }
 
-pub unsafe extern "system" fn features(
-    _: vk::PhysicalDevice,
-    out: *mut vk::PhysicalDeviceFeatures,
-) {
-    unsafe { out.write(vk::PhysicalDeviceFeatures::default()) };
-}
-
-pub unsafe extern "system" fn features2(
-    pd: vk::PhysicalDevice,
-    out: *mut vk::PhysicalDeviceFeatures2,
-) {
-    unsafe {
-        features(pd, &raw mut (*out).features);
-        let chain = (*out).p_next;
-        fill(
-            chain,
-            vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true),
-        );
-        fill(
-            chain,
-            vk::PhysicalDeviceTimelineSemaphoreFeatures::default().timeline_semaphore(true),
-        );
-        fill(
-            chain,
-            vk::PhysicalDeviceVulkan13Features::default().synchronization2(true),
-        );
-        fill(
-            chain,
-            vk::PhysicalDeviceSynchronization2Features::default().synchronization2(true),
-        );
-        fill(
-            chain,
-            vk::PhysicalDeviceVideoMaintenance1FeaturesKHR::default().video_maintenance1(true),
-        );
-        fill(
-            chain,
-            vk::PhysicalDeviceVideoDecodeVP9FeaturesKHR::default().video_decode_vp9(true),
-        );
-    }
-}
-
-const HEAP_SIZE: u64 = 1 << 32;
+pub(crate) const HEAP_SIZE: u64 = 1 << 32;
 
 pub unsafe extern "system" fn memory(
     _: vk::PhysicalDevice,
@@ -186,81 +240,6 @@ pub unsafe extern "system" fn memory2(
     out: *mut vk::PhysicalDeviceMemoryProperties2,
 ) {
     unsafe { memory(pd, &raw mut (*out).memory_properties) };
-}
-
-// gpu-video also selects graphics and compute families for its transfer paths
-const MAX_FAMILIES: usize = 4;
-pub const DECODE: u32 = 2;
-pub const ENCODE: u32 = 3;
-
-fn family_count() -> usize {
-    if encode::available() {
-        MAX_FAMILIES
-    } else {
-        ENCODE as usize
-    }
-}
-
-fn families() -> [vk::QueueFamilyProperties; MAX_FAMILIES] {
-    use vk::QueueFlags as Q;
-    [
-        Q::GRAPHICS | Q::COMPUTE | Q::TRANSFER,
-        Q::COMPUTE | Q::TRANSFER,
-        Q::VIDEO_DECODE_KHR | Q::TRANSFER,
-        Q::VIDEO_ENCODE_KHR | Q::TRANSFER,
-    ]
-    .map(|flags| {
-        vk::QueueFamilyProperties::default()
-            .queue_count(1)
-            .queue_flags(flags)
-            .min_image_transfer_granularity(vk::Extent3D {
-                width: 1,
-                height: 1,
-                depth: 1,
-            })
-    })
-}
-
-pub unsafe extern "system" fn queues(
-    _: vk::PhysicalDevice,
-    count: *mut u32,
-    out: *mut vk::QueueFamilyProperties,
-) {
-    unsafe { enumerate(count, out, &families()[..family_count()]) };
-}
-
-pub unsafe extern "system" fn queues2(
-    _: vk::PhysicalDevice,
-    count: *mut u32,
-    out: *mut vk::QueueFamilyProperties2,
-) {
-    use vk::VideoCodecOperationFlagsKHR as Ops;
-    if out.is_null() {
-        unsafe { count.write(family_count() as u32) };
-        return;
-    }
-    let n = family_count().min(unsafe { *count } as usize);
-    for (i, family) in families().into_iter().take(n).enumerate() {
-        let ops = match i as u32 {
-            DECODE => Ops::DECODE_H264 | Ops::DECODE_VP9,
-            ENCODE => Ops::ENCODE_H264,
-            _ => Ops::NONE,
-        };
-        unsafe {
-            let dst = out.add(i);
-            (*dst).queue_family_properties = family;
-            fill(
-                (*dst).p_next,
-                vk::QueueFamilyVideoPropertiesKHR::default().video_codec_operations(ops),
-            );
-            fill(
-                (*dst).p_next,
-                vk::QueueFamilyQueryResultStatusPropertiesKHR::default()
-                    .query_result_status_support(!ops.is_empty()),
-            );
-        }
-    }
-    unsafe { count.write(n as u32) };
 }
 
 pub unsafe extern "system" fn format(
@@ -304,11 +283,12 @@ pub unsafe extern "system" fn image_format(
     ty: vk::ImageType,
     tiling: vk::ImageTiling,
     usage: vk::ImageUsageFlags,
-    _: vk::ImageCreateFlags,
+    flags: vk::ImageCreateFlags,
     out: *mut vk::ImageFormatProperties,
 ) -> vk::Result {
     if ty != vk::ImageType::TYPE_2D
         || tiling != vk::ImageTiling::OPTIMAL
+        || !profile::supports_flags(flags)
         || !Layout::from_format(fmt).is_some_and(|layout| layout.usage().contains(usage))
     {
         unsafe { out.write(Default::default()) };
@@ -335,9 +315,19 @@ pub unsafe extern "system" fn image_format2(
     out: *mut vk::ImageFormatProperties2,
 ) -> vk::Result {
     let i = unsafe { &*info };
+    unsafe { (*out).image_format_properties = Default::default() };
+    if let Some(external) =
+        unsafe { crate::abi::find::<vk::PhysicalDeviceExternalImageFormatInfo>(i.p_next) }
+        && external.handle_type.as_raw() != 0
+    {
+        return vk::Result::ERROR_FORMAT_NOT_SUPPORTED;
+    }
     match unsafe { Profile::picture_layout(i.p_next) } {
         Ok(Some(layout)) if i.format != layout.format() => {
             return vk::Result::ERROR_FORMAT_NOT_SUPPORTED;
+        }
+        Ok(Some(layout)) if !layout.usage().contains(i.usage) => {
+            return vk::Result::ERROR_IMAGE_USAGE_NOT_SUPPORTED_KHR;
         }
         Err(error) => return error,
         _ => (),
@@ -376,6 +366,16 @@ pub fn extension((name, version): (&CStr, u32)) -> vk::ExtensionProperties {
 }
 
 const EXTENSIONS: &[(&CStr, u32)] = &[
+    (ext::private_data::NAME, ext::private_data::SPEC_VERSION),
+    (
+        ext::host_query_reset::NAME,
+        ext::host_query_reset::SPEC_VERSION,
+    ),
+    (khr::maintenance4::NAME, khr::maintenance4::SPEC_VERSION),
+    (
+        khr::synchronization2::NAME,
+        khr::synchronization2::SPEC_VERSION,
+    ),
     (
         khr::timeline_semaphore::NAME,
         khr::timeline_semaphore::SPEC_VERSION,
@@ -418,6 +418,10 @@ fn device_extensions() -> impl Iterator<Item = (&'static CStr, u32)> {
     EXTENSIONS.iter().chain(encode).copied()
 }
 
+pub(crate) fn available(extension: &CStr) -> bool {
+    device_extensions().any(|(name, _)| extension == name)
+}
+
 pub unsafe extern "system" fn extensions(
     _: vk::PhysicalDevice,
     _: *const std::ffi::c_char,
@@ -435,6 +439,7 @@ pub unsafe extern "system" fn create_device(
     out: *mut vk::Device,
 ) -> vk::Result {
     let info = unsafe { &*info };
+    let mut extensions = Vec::new();
     for &p in unsafe {
         array(
             info.pp_enabled_extension_names,
@@ -442,17 +447,32 @@ pub unsafe extern "system" fn create_device(
         )
     } {
         let name = unsafe { CStr::from_ptr(p) };
-        if !device_extensions().any(|(n, _)| n == name) {
+        let Some((extension, _)) = device_extensions().find(|&(n, _)| n == name) else {
             return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
-        }
+        };
+        extensions.push(extension);
+    }
+    if !unsafe { features::supported(info) } {
+        return vk::Result::ERROR_FEATURE_NOT_PRESENT;
     }
     for q in unsafe { array(info.p_queue_create_infos, info.queue_create_info_count) } {
-        if q.queue_count != 1 || q.queue_family_index >= family_count() as u32 {
+        if q.queue_count != 1 || q.queue_family_index >= families::count() {
             return vk::Result::ERROR_INITIALIZATION_FAILED;
         }
     }
-    let wake = Arc::new(Wake::default());
-    let device = Dispatch::new(std::array::from_fn(|_| Dispatch::new(wake.clone())));
+    let wake = Arc::new(Wake::new(MAX_FAMILIES));
+    let queues = std::array::from_fn(|index| {
+        Dispatch::new(Queue {
+            index,
+            wake: wake.clone(),
+        })
+    });
+    let device = Dispatch::new(Device {
+        wake,
+        queues,
+        extensions,
+        private: private::Store::default(),
+    });
     unsafe { out.write(vk::Device::allocate(device)) };
     vk::Result::SUCCESS
 }
@@ -462,7 +482,7 @@ pub unsafe extern "system" fn destroy_device(device: vk::Device, _: Allocator) {
 }
 
 pub unsafe extern "system" fn queue(device: vk::Device, family: u32, _: u32, out: *mut vk::Queue) {
-    let q = &unsafe { device.get() }.data[family as usize];
+    let q = &unsafe { device.get() }.data.queues[family as usize];
     unsafe { out.write(vk::Queue::from_raw(std::ptr::from_ref(q) as u64)) };
 }
 
@@ -474,10 +494,10 @@ pub unsafe extern "system" fn queue2(
     unsafe { queue(device, (*info).queue_family_index, (*info).queue_index, out) };
 }
 
-// CPU submissions finish before returning to the caller
-pub unsafe extern "system" fn device_wait(_: vk::Device) -> vk::Result {
-    vk::Result::SUCCESS
+pub unsafe extern "system" fn device_wait(device: vk::Device) -> vk::Result {
+    unsafe { device.get() }.data.wake.idle(IdleScope::Device)
 }
-pub unsafe extern "system" fn queue_wait(_: vk::Queue) -> vk::Result {
-    vk::Result::SUCCESS
+pub unsafe extern "system" fn queue_wait(queue: vk::Queue) -> vk::Result {
+    let q = &unsafe { queue.get() }.data;
+    q.wake.idle(IdleScope::Queue(q.index))
 }

@@ -95,7 +95,9 @@ fn changing_rate_keeps_the_damn_reference() {
             bitrate,
             fps: 60000. / 1001.,
         });
-        let len = encoder.encode(input, frame, rate, 0, &mut dst).unwrap();
+        let len = encoder
+            .encode(input, frame, rate, Prefix::Omit, 0, &mut dst)
+            .unwrap();
         assert_eq!(&dst[..4], &[0, 0, 0, 1]);
         assert_eq!(dst[4] & 31, if idr { 5 } else { 1 });
         assert_eq!(openh264::nal_units(&dst[..len]).count(), 1);
@@ -114,13 +116,14 @@ fn changing_rate_keeps_the_damn_reference() {
                 },
                 predicted,
                 Rate::default(),
+                Prefix::Omit,
                 0,
                 &mut dst
             )
             .is_err()
     );
     assert_eq!(
-        encoder.encode(input, predicted, Rate::default(), 0, &mut []),
+        encoder.encode(input, predicted, Rate::default(), Prefix::Omit, 0, &mut []),
         Err(vk::Result::ERROR_NOT_ENOUGH_SPACE_KHR)
     );
 }
@@ -203,7 +206,9 @@ fn main_and_high_decode_with_damn_cbr_padding() {
                 }
             };
             let target = if number == 30 { Rate::default() } else { rate };
-            let len = encoder.encode(input, frame, target, 0, &mut dst).unwrap();
+            let len = encoder
+                .encode(input, frame, target, Prefix::Omit, 0, &mut dst)
+                .unwrap();
             if number == 30 {
                 assert_eq!(openh264::nal_units(&dst[..len]).count(), 1);
             } else {
@@ -254,6 +259,7 @@ fn level_52_limits_the_whole_damn_frame_as_well_as_each_side() {
                 },
                 Frame::Idr { id: 0 },
                 Rate::default(),
+                Prefix::Omit,
                 0,
                 &mut dst,
             )
@@ -322,7 +328,14 @@ fn changing_the_damn_qp_preserves_the_reference_and_crop() {
     assert_eq!(min_qp(), min);
     for qp in [min - 1, 52] {
         assert_eq!(
-            encoder.encode(input, Frame::Idr { id: 0 }, disabled, qp, &mut dst),
+            encoder.encode(
+                input,
+                Frame::Idr { id: 0 },
+                disabled,
+                Prefix::Omit,
+                qp,
+                &mut dst
+            ),
             Err(INVALID)
         );
     }
@@ -342,7 +355,7 @@ fn changing_the_damn_qp_preserves_the_reference_and_crop() {
                 order: 2 * number as i32,
             }
         };
-        let result = encoder.encode(input, frame, rate, qp, &mut dst);
+        let result = encoder.encode(input, frame, rate, Prefix::Omit, qp, &mut dst);
         if number == 2 && rate == Rate::default() {
             assert_eq!(result, Err(vk::Result::ERROR_FEATURE_NOT_PRESENT));
             continue;
@@ -395,11 +408,87 @@ fn a_high_contrast_picture_fits_the_damn_single_slice() {
                 Nv12 { y, uv, stride: 640 },
                 Frame::Idr { id },
                 rate,
+                Prefix::Omit,
                 36,
                 &mut dst,
             )
             .unwrap();
         assert_eq!(&dst[..5], &[0, 0, 0, 1, 0x65]);
         assert_eq!(openh264::nal_units(&dst[..len]).count(), 1);
+    }
+}
+
+#[test]
+fn prefix_goes_before_the_damn_slice_only_when_requested() {
+    let input = Nv12 {
+        y: &[70; 4096],
+        uv: &[128; 2048],
+        stride: 64,
+    };
+    for id in [
+        vk::H264ProfileIdc::BASELINE,
+        vk::H264ProfileIdc::MAIN,
+        vk::H264ProfileIdc::HIGH,
+    ] {
+        let sps = vk::H264SequenceParameterSet::default()
+            .flags(vk::H264SpsFlags::default().frame_mbs_only_flag(1))
+            .profile_idc(id)
+            .chroma_format_idc(vk::H264ChromaFormatIdc::TYPE_420)
+            .max_num_ref_frames(1)
+            .pic_order_cnt_type(vk::H264PocType::TYPE_2)
+            .level_idc(vk::H264LevelIdc::TYPE_3_1)
+            .pic_width_in_mbs_minus1(3)
+            .pic_height_in_map_units_minus1(3);
+        let mut encoder = unsafe { Encoder::with_library(test_library(), &sps) }.unwrap();
+        let (sps, pps) = encoder.headers();
+        let mut stream = [sps, pps].concat();
+        let mut decoder = Decoder::new().unwrap();
+        let mut output = [0; 4096];
+        for (frame, prefix, expected) in [
+            (Frame::Idr { id: 0 }, Prefix::Generate, &[14, 5][..]),
+            (
+                Frame::Predicted {
+                    number: 1,
+                    order: 2,
+                },
+                Prefix::Omit,
+                &[1],
+            ),
+            (
+                Frame::Predicted {
+                    number: 2,
+                    order: 4,
+                },
+                Prefix::Generate,
+                &[14, 1],
+            ),
+        ] {
+            let len = encoder
+                .encode(input, frame, Rate::default(), prefix, 0, &mut output)
+                .unwrap();
+            let kinds: Vec<_> = output[..len]
+                .windows(4)
+                .filter(|bytes| bytes[..3] == [0, 0, 1])
+                .map(|bytes| bytes[3] & 31)
+                .collect();
+            assert_eq!(kinds, expected);
+            stream.extend_from_slice(&output[..len]);
+            assert_eq!(
+                decoder.decode(&stream).unwrap().unwrap().dimensions(),
+                (64, 64)
+            );
+            stream.clear();
+        }
+        assert_eq!(
+            encoder.encode(
+                input,
+                Frame::Idr { id: 1 },
+                Rate::default(),
+                Prefix::Generate,
+                0,
+                &mut output[..6]
+            ),
+            Err(vk::Result::ERROR_NOT_ENOUGH_SPACE_KHR)
+        );
     }
 }

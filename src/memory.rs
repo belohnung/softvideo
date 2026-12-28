@@ -31,7 +31,7 @@ pub unsafe extern "system" fn allocate(
     out: *mut vk::DeviceMemory,
 ) -> vk::Result {
     let size = unsafe { (*info).allocation_size };
-    if size == 0 || size > isize::MAX as u64 {
+    if size == 0 || size > crate::device::HEAP_SIZE {
         return vk::Result::ERROR_OUT_OF_DEVICE_MEMORY;
     }
     let Ok(layout) = Layout::from_size_align(size as usize, ALIGN) else {
@@ -44,8 +44,8 @@ pub unsafe extern "system" fn allocate(
     vk::Result::SUCCESS
 }
 
-pub unsafe extern "system" fn free(_: vk::Device, memory: vk::DeviceMemory, _: Allocator) {
-    unsafe { memory.destroy() };
+pub unsafe extern "system" fn free(device: vk::Device, memory: vk::DeviceMemory, _: Allocator) {
+    unsafe { memory.destroy_child(device) };
 }
 
 pub unsafe extern "system" fn map(
@@ -95,6 +95,13 @@ impl Storage {
         }
     }
 
+    unsafe fn requirements2(&self, out: *mut vk::MemoryRequirements2) {
+        unsafe {
+            (*out).memory_requirements = self.requirements();
+            fill((*out).p_next, vk::MemoryDedicatedRequirements::default());
+        }
+    }
+
     unsafe fn bind(&self, memory: vk::DeviceMemory, offset: u64) -> vk::Result {
         let capacity = unsafe { memory.get() }.layout.size() as u64;
         if !offset.is_multiple_of(ALIGN as u64)
@@ -108,7 +115,7 @@ impl Storage {
     }
 
     // Only borrow the region involved in the transfer; gpu-allocator packs many resources together
-    unsafe fn region(&self, offset: u64, size: u64) -> VkResult<*mut [u8]> {
+    pub(crate) unsafe fn region(&self, offset: u64, size: u64) -> VkResult<*mut [u8]> {
         let &(memory, base) = self.binding.get().ok_or(BOUNDS)?;
         let available = self.size.checked_sub(offset).ok_or(BOUNDS)?;
         let len = if size == vk::WHOLE_SIZE {
@@ -149,6 +156,9 @@ pub unsafe extern "system" fn create_buffer(
 ) -> vk::Result {
     let info = unsafe { &*info };
     use vk::BufferUsageFlags as F;
+    if info.size > crate::device::HEAP_SIZE {
+        return vk::Result::ERROR_OUT_OF_DEVICE_MEMORY;
+    }
     if info
         .usage
         .intersects(F::VIDEO_ENCODE_DST_KHR | F::VIDEO_ENCODE_SRC_KHR)
@@ -160,8 +170,8 @@ pub unsafe extern "system" fn create_buffer(
     vk::Result::SUCCESS
 }
 
-pub unsafe extern "system" fn destroy_buffer(_: vk::Device, buffer: vk::Buffer, _: Allocator) {
-    unsafe { buffer.destroy() };
+pub unsafe extern "system" fn destroy_buffer(device: vk::Device, buffer: vk::Buffer, _: Allocator) {
+    unsafe { buffer.destroy_child(device) };
 }
 
 pub unsafe extern "system" fn buffer_requirements(
@@ -173,14 +183,11 @@ pub unsafe extern "system" fn buffer_requirements(
 }
 
 pub unsafe extern "system" fn buffer_requirements2(
-    device: vk::Device,
+    _: vk::Device,
     info: *const vk::BufferMemoryRequirementsInfo2,
     out: *mut vk::MemoryRequirements2,
 ) {
-    unsafe {
-        buffer_requirements(device, (*info).buffer, &raw mut (*out).memory_requirements);
-        fill((*out).p_next, vk::MemoryDedicatedRequirements::default());
-    }
+    unsafe { (*info).buffer.get().requirements2(out) };
 }
 
 pub unsafe extern "system" fn bind_buffer(
@@ -215,6 +222,54 @@ pub struct Image {
 }
 
 impl Image {
+    unsafe fn new(i: &vk::ImageCreateInfo) -> VkResult<Self> {
+        let vk::Extent3D {
+            width,
+            height,
+            depth,
+        } = i.extent;
+        let Some(layout) = ImageLayout::from_format(i.format) else {
+            return Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED);
+        };
+        match unsafe { Profile::picture_layout(i.p_next) } {
+            Ok(Some(requested)) if layout != requested => {
+                return Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED);
+            }
+            Err(error) => return Err(error),
+            _ => (),
+        }
+        if i.image_type != vk::ImageType::TYPE_2D
+            || i.tiling != vk::ImageTiling::OPTIMAL
+            || !profile::supports_flags(i.flags)
+            || !layout.usage().contains(i.usage)
+            || depth != 1
+            || i.mip_levels != 1
+            || i.samples != vk::SampleCountFlagBits::TYPE_1
+            || !(1..=profile::MAX_LAYERS).contains(&i.array_layers)
+            || width.max(height) > profile::MAX_SIDE
+            || width.min(height) == 0
+            || (width | height) % 2 != 0
+        {
+            return Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED);
+        }
+        let size = u64::from(width * height) * layout.bytes_per_sample() as u64 * 3 / 2
+            * u64::from(i.array_layers);
+        if size > crate::device::HEAP_SIZE {
+            return Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
+        }
+        Ok(Self {
+            layout,
+            storage: Storage::new(size),
+            width: width as usize,
+            height: height as usize,
+            layers: i.array_layers,
+        })
+    }
+
+    fn layer_size(&self) -> u64 {
+        self.storage.size / u64::from(self.layers)
+    }
+
     fn pitch(&self) -> usize {
         self.width * self.layout.bytes_per_sample()
     }
@@ -225,7 +280,7 @@ impl Image {
         if layer >= self.layers {
             return Err(BOUNDS);
         }
-        let size = (self.luma_len() * 3 / 2) as u64;
+        let size = self.layer_size();
         unsafe { self.storage.region(size * u64::from(layer), size) }
     }
 }
@@ -244,49 +299,16 @@ pub unsafe extern "system" fn create_image(
     out: *mut vk::Image,
 ) -> vk::Result {
     let i = unsafe { &*info };
-    let vk::Extent3D {
-        width,
-        height,
-        depth,
-    } = i.extent;
-    let Some(layout) = ImageLayout::from_format(i.format) else {
-        return vk::Result::ERROR_FORMAT_NOT_SUPPORTED;
-    };
-    match unsafe { Profile::picture_layout(i.p_next) } {
-        Ok(Some(requested)) if layout != requested => {
-            return vk::Result::ERROR_FORMAT_NOT_SUPPORTED;
-        }
+    let image = match unsafe { Image::new(i) } {
+        Ok(image) => image,
         Err(error) => return error,
-        _ => (),
-    }
-    if i.image_type != vk::ImageType::TYPE_2D
-        || i.tiling != vk::ImageTiling::OPTIMAL
-        || !layout.usage().contains(i.usage)
-        || depth != 1
-        || i.mip_levels != 1
-        || i.samples != vk::SampleCountFlagBits::TYPE_1
-        || !(1..=profile::MAX_LAYERS).contains(&i.array_layers)
-        || width.max(height) > profile::MAX_SIDE
-        || width.min(height) == 0
-        || (width | height) % 2 != 0
-    {
-        return vk::Result::ERROR_FORMAT_NOT_SUPPORTED;
-    }
-    let size = u64::from(width * height) * layout.bytes_per_sample() as u64 * 3 / 2
-        * u64::from(i.array_layers);
-    let image = Image {
-        layout,
-        storage: Storage::new(size),
-        width: width as usize,
-        height: height as usize,
-        layers: i.array_layers,
     };
     unsafe { out.write(vk::Image::allocate(image)) };
     vk::Result::SUCCESS
 }
 
-pub unsafe extern "system" fn destroy_image(_: vk::Device, image: vk::Image, _: Allocator) {
-    unsafe { image.destroy() };
+pub unsafe extern "system" fn destroy_image(device: vk::Device, image: vk::Image, _: Allocator) {
+    unsafe { image.destroy_child(device) };
 }
 
 pub unsafe extern "system" fn image_requirements(
@@ -298,14 +320,11 @@ pub unsafe extern "system" fn image_requirements(
 }
 
 pub unsafe extern "system" fn image_requirements2(
-    device: vk::Device,
+    _: vk::Device,
     info: *const vk::ImageMemoryRequirementsInfo2,
     out: *mut vk::MemoryRequirements2,
 ) {
-    unsafe {
-        image_requirements(device, (*info).image, &raw mut (*out).memory_requirements);
-        fill((*out).p_next, vk::MemoryDedicatedRequirements::default());
-    }
+    unsafe { (*info).image.get().storage.requirements2(out) };
 }
 
 pub unsafe extern "system" fn bind_image(
@@ -347,8 +366,8 @@ pub unsafe extern "system" fn create_view(
     vk::Result::SUCCESS
 }
 
-pub unsafe extern "system" fn destroy_view(_: vk::Device, view: vk::ImageView, _: Allocator) {
-    unsafe { view.destroy() };
+pub unsafe extern "system" fn destroy_view(device: vk::Device, view: vk::ImageView, _: Allocator) {
+    unsafe { view.destroy_child(device) };
 }
 
 #[derive(Clone, Copy)]
@@ -504,61 +523,11 @@ impl Picture {
     }
 }
 
-#[derive(Clone, Copy)]
-pub enum Direction {
-    Upload,
-    Download,
-}
+mod transfer;
+pub use transfer::{Direction, Transfer};
 
-pub struct Transfer {
-    pub direction: Direction,
-    pub buffer: vk::Buffer,
-    pub image: vk::Image,
-    pub region: vk::BufferImageCopy,
-}
-
-impl Transfer {
-    pub unsafe fn execute(&self) -> VkResult<()> {
-        let i = unsafe { self.image.get() };
-        let b = unsafe { self.buffer.get() };
-        let r = &self.region;
-        let layers = r.image_subresource;
-        // Plane 1 extents and pitches are measured in two-component chroma texels
-        let sample = i.layout.bytes_per_sample();
-        let (start, texel, rows) = match layers.aspect_mask {
-            vk::ImageAspectFlags::PLANE_0 => (0, sample, i.height),
-            vk::ImageAspectFlags::PLANE_1 => (i.luma_len(), 2 * sample, i.height / 2),
-            _ => return Err(BOUNDS),
-        };
-        let x = usize::try_from(r.image_offset.x).map_err(|_| BOUNDS)? * texel;
-        let y = usize::try_from(r.image_offset.y).map_err(|_| BOUNDS)?;
-        let bytes = r.image_extent.width as usize * texel;
-        let height = r.image_extent.height as usize;
-        if x + bytes > i.pitch() || y + height > rows {
-            return Err(BOUNDS);
-        }
-        let pitch = r.buffer_row_length.max(r.image_extent.width) as u64 * texel as u64;
-        let image_rows = r.buffer_image_height.max(r.image_extent.height) as u64;
-        for layer in 0..layers.layer_count {
-            let base = layers.base_array_layer.checked_add(layer).ok_or(BOUNDS)?;
-            let dst = unsafe { i.layer(base)? }.cast::<u8>();
-            for row in 0..height {
-                let line = u64::from(layer) * image_rows + row as u64;
-                let off = line
-                    .checked_mul(pitch)
-                    .and_then(|n| n.checked_add(r.buffer_offset))
-                    .ok_or(BOUNDS)?;
-                let buffer = unsafe { b.region(off, bytes as u64)? }.cast::<u8>();
-                // Bounds checked above; the submitter synchronizes access to both resources
-                unsafe {
-                    let image = dst.add(start + (row + y) * i.pitch() + x);
-                    match self.direction {
-                        Direction::Upload => image.copy_from(buffer, bytes),
-                        Direction::Download => buffer.copy_from(image, bytes),
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-}
+mod requirements;
+pub use requirements::{
+    commitment, device_buffer_requirements, device_image_requirements, device_sparse_requirements,
+    sparse_requirements, sparse_requirements2, subresource_layout,
+};

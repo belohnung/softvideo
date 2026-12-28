@@ -4,8 +4,8 @@ use lye::{TaggedStructure, khr, vk};
 const FORMAT: vk::Format = vk::Format::G8_B8R8_2PLANE_420_UNORM;
 
 #[test]
-fn the_damn_encode_queue_formats_and_commands_agree() {
-    use vk::{FormatFeatureFlags as F, ImageUsageFlags as I, QueueFlags as Q};
+fn the_damn_encode_extensions_formats_and_commands_agree() {
+    use vk::{FormatFeatureFlags as F, ImageUsageFlags as I};
     let c = Client::new();
     let pd = c.physical;
     let extensions = unsafe { c.instance.enumerate_device_extension_properties(pd, None) }.unwrap();
@@ -18,33 +18,6 @@ fn the_damn_encode_queue_formats_and_commands_agree() {
     assert_eq!(encode, crate::encode::available());
     assert_eq!(supports(khr::video_encode_queue::NAME), encode);
     assert!(supports(khr::video_decode_h264::NAME) && supports(khr::video_decode_vp9::NAME));
-    let queues = unsafe { c.instance.get_physical_device_queue_family_properties(pd) };
-    assert_eq!(queues.len(), 3 + usize::from(encode));
-    let mut ops = vec![vk::QueueFamilyVideoPropertiesKHR::default(); queues.len()];
-    let mut props: Vec<_> = ops
-        .iter_mut()
-        .map(|o| vk::QueueFamilyProperties2::default().push(o))
-        .collect();
-    assert_eq!(
-        unsafe {
-            c.instance
-                .get_physical_device_queue_family_properties2_len(pd)
-        },
-        queues.len()
-    );
-    unsafe {
-        c.instance
-            .get_physical_device_queue_family_properties2(pd, &mut props)
-    };
-    for (q, video) in queues.iter().zip(ops) {
-        let has_encode = q.queue_flags.contains(Q::VIDEO_ENCODE_KHR);
-        assert_eq!(
-            video
-                .video_codec_operations
-                .contains(vk::VideoCodecOperationFlagsKHR::ENCODE_H264),
-            has_encode
-        );
-    }
     let features = unsafe { c.instance.get_physical_device_format_properties(pd, FORMAT) }
         .optimal_tiling_features;
     let info = vk::PhysicalDeviceVideoFormatInfoKHR::default().image_usage(I::VIDEO_DECODE_DST_KHR);

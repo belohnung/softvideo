@@ -3,7 +3,7 @@
 use crate::abi::{Allocator, Object, array, fill, find};
 use crate::{
     decode_h264,
-    encode::{Encoder, Frame, Rate},
+    encode::{Encoder, Frame, Prefix, Rate},
     memory::{Bitstream, Picture, Planar, Rows},
     profile::{Profile, UNSUPPORTED},
     vp9,
@@ -52,7 +52,7 @@ pub unsafe extern "system" fn create(
     };
     let caps = profile.caps();
     let max = i.max_coded_extent;
-    if i.queue_family_index != profile.family()
+    if !crate::device::supports(i.queue_family_index, profile.operation())
         || i.picture_format != profile.layout().format()
         || (i.max_dpb_slots > 0 && i.reference_picture_format != profile.layout().format())
         || i.max_dpb_slots > caps.max_dpb_slots
@@ -83,8 +83,12 @@ pub unsafe extern "system" fn create(
     vk::Result::SUCCESS
 }
 
-pub unsafe extern "system" fn destroy(_: vk::Device, session: vk::VideoSessionKHR, _: Allocator) {
-    unsafe { session.destroy() };
+pub unsafe extern "system" fn destroy(
+    device: vk::Device,
+    session: vk::VideoSessionKHR,
+    _: Allocator,
+) {
+    unsafe { session.destroy_child(device) };
 }
 
 // Codecs allocate their own working memory
@@ -218,11 +222,11 @@ pub unsafe extern "system" fn update_parameters(
 }
 
 pub unsafe extern "system" fn destroy_parameters(
-    _: vk::Device,
+    device: vk::Device,
     params: vk::VideoSessionParametersKHR,
     _: Allocator,
 ) {
-    unsafe { params.destroy() };
+    unsafe { params.destroy_child(device) };
 }
 
 pub unsafe extern "system" fn encoded_parameters(
@@ -309,6 +313,7 @@ pub enum Operation {
         src: Picture,
         dst: Bitstream,
         frame: Frame,
+        prefix: Prefix,
         constant_qp: i32,
     },
     DecodeH264 {
@@ -319,6 +324,7 @@ pub enum Operation {
         pps: u8,
     },
     DecodeVp9 {
+        refresh: u8,
         src: Bitstream,
         dst: Targets,
     },
@@ -352,6 +358,11 @@ impl Operation {
             src,
             dst,
             frame,
+            prefix: if info.generate_prefix_nalu == vk::TRUE {
+                Prefix::Generate
+            } else {
+                Prefix::Omit
+            },
             constant_qp: slice.constant_qp,
         })
     }
@@ -395,7 +406,12 @@ impl Operation {
             let start = u64::from(info.uncompressed_header_offset);
             src.offset = src.offset.checked_add(start).ok_or(INVALID)?;
             src.size = src.size.checked_sub(start).ok_or(INVALID)?;
-            Ok(Self::DecodeVp9 { src, dst })
+            let picture = unsafe { info.p_std_picture_info.as_ref() }.ok_or(INVALID)?;
+            Ok(Self::DecodeVp9 {
+                src,
+                dst,
+                refresh: picture.refresh_frame_flags,
+            })
         } else {
             Err(UNSUPPORTED)
         }
@@ -413,6 +429,7 @@ impl Operation {
                     src,
                     dst,
                     frame,
+                    prefix,
                     constant_qp,
                 },
                 Engine::Encode(rate),
@@ -422,7 +439,7 @@ impl Operation {
                 };
                 let mut encoder = params.lock().unwrap();
                 let input = unsafe { src.input(encoder.extent())? };
-                return encoder.encode(input, *frame, *rate, *constant_qp, unsafe {
+                return encoder.encode(input, *frame, *rate, *prefix, *constant_qp, unsafe {
                     &mut *dst.bytes()?
                 });
             }
@@ -451,8 +468,8 @@ impl Operation {
                 };
                 unsafe { dst.write(planar, *rows)? };
             }
-            (Self::DecodeVp9 { src, dst }, Engine::Vp9(decoder)) => {
-                if let Some(frame) = decoder.decode(unsafe { &*src.bytes()? })? {
+            (Self::DecodeVp9 { src, dst, refresh }, Engine::Vp9(decoder)) => {
+                if let Some(frame) = decoder.decode(unsafe { &*src.bytes()? }, *refresh)? {
                     unsafe { dst.write(frame, Rows::Frame)? };
                 }
             }

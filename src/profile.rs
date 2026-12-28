@@ -1,12 +1,22 @@
 //! The same profile checks serve discovery, format queries and session creation
 
 use crate::abi::{array, fill, find};
-use crate::device::{self, extension};
+use crate::device::extension;
 use lye::{VkResult, video, vk};
 
 pub const MAX_SIDE: u32 = 8192;
 pub const H264_MAX_SIDE: u32 = 4096;
-pub const MAX_LAYERS: u32 = 17;
+pub const MAX_LAYERS: u32 = 256;
+
+pub fn image_flags() -> vk::ImageCreateFlags {
+    vk::ImageCreateFlags::MUTABLE_FORMAT
+        | vk::ImageCreateFlags::EXTENDED_USAGE
+        | vk::ImageCreateFlags::ALIAS
+}
+
+pub fn supports_flags(flags: vk::ImageCreateFlags) -> bool {
+    (image_flags() | vk::ImageCreateFlags::VIDEO_PROFILE_INDEPENDENT_KHR).contains(flags)
+}
 pub const UNSUPPORTED: vk::Result = vk::Result::ERROR_VIDEO_PROFILE_CODEC_NOT_SUPPORTED_KHR;
 const BAD_FORMAT: vk::Result = vk::Result::ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR;
 
@@ -122,10 +132,12 @@ impl Profile {
         }
     }
 
-    pub fn family(self) -> u32 {
+    pub fn operation(self) -> vk::VideoCodecOperationFlagsKHR {
+        use vk::VideoCodecOperationFlagsKHR as Op;
         match self {
-            Self::H264Encode(_) => device::ENCODE,
-            _ => device::DECODE,
+            Self::H264Encode(_) => Op::ENCODE_H264,
+            Self::H264Decode => Op::DECODE_H264,
+            Self::Vp9Decode(_) => Op::DECODE_VP9,
         }
     }
 
@@ -242,6 +254,7 @@ pub unsafe extern "system" fn capabilities(
                 fill(
                     p_next,
                     vk::VideoEncodeH264CapabilitiesKHR::default()
+                        .flags(vk::VideoEncodeH264CapabilityFlagsKHR::GENERATE_PREFIX_NALU)
                         .max_level_idc(vk::H264LevelIdc::TYPE_5_2)
                         .max_slice_count(1)
                         .max_p_picture_l0_reference_count(1)
@@ -347,6 +360,7 @@ pub unsafe extern "system" fn formats(
                     ..Default::default()
                 }
                 .format(layout.format())
+                .image_create_flags(image_flags())
                 .image_type(vk::ImageType::TYPE_2D)
                 .image_tiling(vk::ImageTiling::OPTIMAL)
                 .image_usage_flags(layout.usage()),

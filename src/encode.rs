@@ -87,6 +87,12 @@ impl Drop for Codec {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Prefix {
+    Omit,
+    Generate,
+}
+
 pub(crate) struct Encoder {
     codec: Codec,
     numbering: Numbering,
@@ -151,6 +157,8 @@ impl Encoder {
         // Single slice; use the full unbalanced bitstream allocation for detailed low-QP pictures
         params.bUseLoadBalancing = false;
         params.bEnableSceneChangeDetect = false;
+        // Reserve native prefix NAL storage; selection is per picture
+        params.bPrefixNalAddingCtrl = true;
         params.iNumRefFrame = 1;
         params.uiIntraPeriod = 0;
         params.iMultipleThreadIdc = 1;
@@ -234,6 +242,7 @@ impl Encoder {
         nv12: Nv12,
         frame: Frame,
         rate: Rate,
+        prefix: Prefix,
         constant_qp: i32,
         dst: &mut [u8],
     ) -> VkResult<usize> {
@@ -287,7 +296,8 @@ impl Encoder {
             visit(&info, |kind, nal| {
                 if matches!(kind, 1 | 5) {
                     written += self.numbering.slice(frame, nal, &mut dst[written..])?;
-                } else if kind == 12 && written != 0 {
+                } else if (kind == 14 && prefix == Prefix::Generate) || (kind == 12 && written != 0)
+                {
                     let end = written + nal.len();
                     dst.get_mut(written..end)
                         .ok_or(vk::Result::ERROR_NOT_ENOUGH_SPACE_KHR)?

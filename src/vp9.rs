@@ -40,11 +40,16 @@ impl Decoder {
         }
     }
 
-    pub fn decode(&mut self, packet: &[u8]) -> VkResult<Option<Planar<'_>>> {
+    pub fn decode(&mut self, packet: &[u8], refresh: u8) -> VkResult<Option<Planar<'_>>> {
         match self {
             Self::Bundled(decoder) => {
                 if !decoder.decode(packet).map_err(|_| BAD_PACKET)? {
-                    return Ok(None);
+                    let Some(show) = show_hidden(packet, refresh) else {
+                        return Ok(None);
+                    };
+                    if !decoder.decode(&[show]).map_err(|_| BAD_PACKET)? {
+                        return Err(BAD_PACKET);
+                    }
                 }
                 let frame = decoder.frame().ok_or(BAD_PACKET)?;
                 if frame.format != sk_vpx_sys::Format::I420 {
@@ -57,9 +62,25 @@ impl Decoder {
                     strides: frame.planes.map(|p| p.stride),
                 }))
             }
-            Self::System(decoder) => decoder.decode(packet),
+            Self::System(decoder) => decoder.decode(packet, refresh),
         }
     }
+}
+
+// A hidden frame has no display output; show_existing_frame selects a refreshed
+// reference without changing the map. Profiles 0 and 2 have a four-bit prefix.
+fn show_hidden(packet: &[u8], refresh: u8) -> Option<u8> {
+    let header = *packet.first()?;
+    if !matches!(header & 0xfa, 0x80 | 0x90) {
+        return None;
+    }
+    // Keyframes implicitly replace all eight references
+    let slot = match (header & 0x04, refresh) {
+        (0, _) => 0,
+        (_, 0) => return None,
+        (_, mask) => mask.trailing_zeros() as u8,
+    };
+    Some((header & 0xf0) | 0x08 | slot)
 }
 
 type Vp9Interface = unsafe extern "C" fn() -> *const vpx::vpx_codec_iface_t;
@@ -157,7 +178,7 @@ impl<'a> SystemDecoder<'a> {
         })
     }
 
-    fn decode(&mut self, packet: &[u8]) -> VkResult<Option<Planar<'_>>> {
+    fn decode(&mut self, packet: &[u8], refresh: u8) -> VkResult<Option<Planar<'_>>> {
         let size = u32::try_from(packet.len()).map_err(|_| BAD_PACKET)?;
         if size == 0 {
             return Err(BAD_PACKET);
@@ -177,10 +198,13 @@ impl<'a> SystemDecoder<'a> {
             return Err(BAD_PACKET);
         }
         let mut iter = ptr::null();
-        // One frame per command; hidden pictures update references without display output
+
         let Some(img) = (unsafe { (self.api.frame)(&mut *self.context, &mut iter).as_ref() })
         else {
-            return Ok(None);
+            return match show_hidden(packet, refresh) {
+                Some(show) => self.decode(&[show], 0),
+                None => Ok(None),
+            };
         };
         let (width, height) = (img.d_w as usize, img.d_h as usize);
         const I010: i32 = vpx::VPX_IMG_FMT_I420 | vpx::VPX_IMG_FMT_HIGHBITDEPTH;

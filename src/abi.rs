@@ -39,6 +39,16 @@ pub trait Object: Handle + Copy {
         unsafe { &mut *(self.as_raw() as *mut Self::Data) }
     }
 
+    /// SAFETY: a live parent device; child lifetime ends here
+    unsafe fn destroy_child(self, device: vk::Device) {
+        if !self.is_null() {
+            unsafe {
+                crate::device::private::retire(device, self);
+                self.destroy();
+            }
+        }
+    }
+
     /// SAFETY: a matching allocation; no outstanding references
     unsafe fn destroy(self) {
         if !self.is_null() {
