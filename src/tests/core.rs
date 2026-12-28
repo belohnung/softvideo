@@ -2,163 +2,37 @@ use super::{Client, TaggedStructure, vk};
 use lye::{VkResult, ext, khr};
 
 #[test]
-fn global_commands_and_video_discovery_use_the_right_damn_scope() {
-    let c = Client::new();
-    let instance = c.instance.handle();
-    let global = vk::Instance::null();
-    let found = |i, name: &std::ffi::CStr| unsafe {
-        crate::vk_icdGetInstanceProcAddr(i, name.as_ptr()).is_some()
-    };
-    for name in [
-        c"vkCreateInstance",
-        c"vkEnumerateInstanceVersion",
-        c"vkEnumerateInstanceLayerProperties",
-        c"vkEnumerateInstanceExtensionProperties",
-    ] {
-        assert!(found(global, name));
-        assert!(!found(instance, name));
+#[ignore = "requires the Softvideo layer over Mesa lavapipe"]
+fn older_damn_instances_keep_the_native_lavapipe_queues() -> VkResult<()> {
+    let c = Client::with_api(vk::API_VERSION_1_2);
+    unsafe {
+        let extensions = c
+            .instance
+            .enumerate_device_extension_properties(c.physical, None)?;
+        assert!(
+            !extensions
+                .iter()
+                .any(|e| e.extension_name_as_c_str().unwrap() == khr::video_queue::NAME)
+        );
+        let queues = c
+            .instance
+            .get_physical_device_queue_family_properties(c.physical);
+        assert_eq!(queues.len(), 1);
+        assert!(queues[0].queue_count >= 2);
+        let queues = [vk::DeviceQueueCreateInfo::default().queue_priorities(&[1., 1.])];
+        let dev = c.instance.create_device(
+            c.physical,
+            &vk::DeviceCreateInfo::default().queue_create_infos(&queues),
+            None,
+        )?;
+        assert_ne!(dev.get_device_queue(0, 0), dev.get_device_queue(0, 1));
+        dev.destroy_device(None);
     }
-    for name in [
-        c"vkCreateDevice",
-        c"vkGetPhysicalDeviceVideoCapabilitiesKHR",
-        c"vkCmdDecodeVideoKHR",
-    ] {
-        assert!(!found(global, name));
-        assert!(found(instance, name));
-    }
-    assert!(found(instance, c"vkGetInstanceProcAddr"));
-    assert!(found(global, c"vkGetInstanceProcAddr"));
-    assert_eq!(
-        found(instance, c"vkCmdEncodeVideoKHR"),
-        crate::encode::available()
-    );
-    let physical = |name: &std::ffi::CStr| unsafe {
-        crate::vk_icdGetPhysicalDeviceProcAddr(instance, name.as_ptr()).is_some()
-    };
-    assert!(physical(c"vkGetPhysicalDeviceVideoCapabilitiesKHR"));
-    assert!(!physical(c"vkCmdDecodeVideoKHR"));
+    Ok(())
 }
 
 #[test]
-fn properties_overwrite_the_whole_damn_output_chain() {
-    let c = Client::new();
-    let mut multiview =
-        vk::PhysicalDeviceMultiviewProperties::default().max_multiview_view_count(u32::MAX);
-    let mut protection =
-        vk::PhysicalDeviceProtectedMemoryProperties::default().protected_no_fault(true);
-    let mut subgroup = vk::PhysicalDeviceSubgroupProperties::default().subgroup_size(u32::MAX);
-    let mut memory = vk::PhysicalDeviceMaintenance3Properties::default();
-    let mut buffer = vk::PhysicalDeviceMaintenance4Properties::default();
-    let mut alignment = vk::PhysicalDeviceTexelBufferAlignmentProperties::default();
-    let mut props = vk::PhysicalDeviceProperties2::default()
-        .push(&mut alignment)
-        .push(&mut memory)
-        .push(&mut multiview)
-        .push(&mut protection)
-        .push(&mut subgroup)
-        .push(&mut buffer);
-    unsafe {
-        c.instance
-            .get_physical_device_properties2(c.physical, &mut props)
-    };
-    let mut v11 = vk::PhysicalDeviceVulkan11Properties::default();
-    let mut v13 = vk::PhysicalDeviceVulkan13Properties::default();
-    let mut props = vk::PhysicalDeviceProperties2::default()
-        .push(&mut v11)
-        .push(&mut v13);
-    unsafe {
-        c.instance
-            .get_physical_device_properties2(c.physical, &mut props)
-    };
-    let limits = props.properties.limits;
-    assert_eq!(
-        multiview.max_multiview_view_count,
-        v11.max_multiview_view_count
-    );
-    assert_eq!(protection.protected_no_fault, v11.protected_no_fault);
-    assert_eq!(subgroup.subgroup_size, v11.subgroup_size);
-    assert!(limits.min_texel_buffer_offset_alignment.is_power_of_two());
-    assert!(limits.min_storage_buffer_offset_alignment.is_power_of_two());
-    assert!(limits.min_uniform_buffer_offset_alignment.is_power_of_two());
-    assert_eq!(
-        alignment.uniform_texel_buffer_offset_alignment_bytes,
-        v13.uniform_texel_buffer_offset_alignment_bytes
-    );
-    assert_eq!(
-        alignment.storage_texel_buffer_offset_alignment_bytes,
-        v13.storage_texel_buffer_offset_alignment_bytes
-    );
-    assert_eq!(
-        alignment
-            .uniform_texel_buffer_offset_alignment_bytes
-            .max(alignment.storage_texel_buffer_offset_alignment_bytes),
-        limits.min_texel_buffer_offset_alignment
-    );
-    let heaps = unsafe { c.instance.get_physical_device_memory_properties(c.physical) };
-    assert_eq!(
-        memory.max_memory_allocation_size,
-        heaps.memory_heaps[0].size
-    );
-    assert_eq!(
-        memory.max_memory_allocation_size,
-        v11.max_memory_allocation_size
-    );
-    assert_eq!(buffer.max_buffer_size, v13.max_buffer_size);
-    assert_eq!(buffer.max_buffer_size, memory.max_memory_allocation_size);
-}
-
-#[test]
-fn device_creation_rejects_the_damn_unsupported_features() {
-    let c = Client::new();
-    let queues = [vk::DeviceQueueCreateInfo::default().queue_priorities(&[1.])];
-    let info = vk::DeviceCreateInfo::default().queue_create_infos(&queues);
-    let mut v13 = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true);
-    let mut v12 = vk::PhysicalDeviceVulkan12Features::default().buffer_device_address(true);
-    let mut chain = vk::PhysicalDeviceFeatures2::default()
-        .push(&mut v12)
-        .push(&mut v13);
-    unsafe {
-        c.instance
-            .get_physical_device_features2(c.physical, &mut chain)
-    };
-    assert_eq!(
-        (
-            v12.host_query_reset,
-            v12.timeline_semaphore,
-            v12.buffer_device_address
-        ),
-        (1, 1, 0)
-    );
-    assert_eq!(
-        (
-            v13.private_data,
-            v13.synchronization2,
-            v13.maintenance4,
-            v13.dynamic_rendering
-        ),
-        (1, 1, 1, 0)
-    );
-    let mut v13 = vk::PhysicalDeviceVulkan13Features::default()
-        .dynamic_rendering(true)
-        .private_data(true);
-    let mut address =
-        vk::PhysicalDeviceBufferDeviceAddressFeatures::default().buffer_device_address(true);
-    let legacy = vk::PhysicalDeviceFeatures::default().geometry_shader(true);
-    let mut features = vk::PhysicalDeviceFeatures2::default().features(legacy);
-    for request in [
-        info.push(&mut v13),
-        info.push(&mut address),
-        info.enabled_features(&legacy),
-        info.push(&mut features),
-    ] {
-        assert!(matches!(
-            unsafe { c.instance.create_device(c.physical, &request, None) },
-            Err(vk::Result::ERROR_FEATURE_NOT_PRESENT)
-        ));
-    }
-}
-
-#[test]
+#[ignore = "requires the Softvideo layer over Mesa lavapipe"]
 fn extension_commands_and_private_data_belong_to_the_damn_device() -> VkResult<()> {
     let c = Client::new();
     let queues = [vk::DeviceQueueCreateInfo::default().queue_priorities(&[1.])];
@@ -210,7 +84,8 @@ fn extension_commands_and_private_data_belong_to_the_damn_device() -> VkResult<(
 }
 
 #[test]
-fn a_host_signal_resumes_the_damn_secondary_at_its_wait() -> VkResult<()> {
+#[ignore = "requires the Softvideo layer over Mesa lavapipe"]
+fn native_damn_timestamp_queries_work_alongside_video() -> VkResult<()> {
     use vk::QueryResultFlags as Flags;
     let c = Client::new();
     unsafe {
@@ -221,14 +96,19 @@ fn a_host_signal_resumes_the_damn_secondary_at_its_wait() -> VkResult<()> {
             .iter()
             .position(|q| q.queue_flags.contains(vk::QueueFlags::VIDEO_DECODE_KHR))
             .unwrap();
-        assert_eq!(queues[family].timestamp_valid_bits, 64);
+        assert_ne!(queues[family].timestamp_valid_bits, 0);
         let queues = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(family as u32)
             .queue_priorities(&[1.])];
         let mut sync = vk::PhysicalDeviceSynchronization2Features::default().synchronization2(true);
         let mut host = vk::PhysicalDeviceHostQueryResetFeatures::default().host_query_reset(true);
+        let names = [
+            khr::video_queue::NAME.as_ptr(),
+            khr::video_decode_queue::NAME.as_ptr(),
+        ];
         let info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queues)
+            .enabled_extension_names(&names)
             .push(&mut sync)
             .push(&mut host);
         let dev = c.instance.create_device(c.physical, &info, None)?;
@@ -249,9 +129,15 @@ fn a_host_signal_resumes_the_damn_secondary_at_its_wait() -> VkResult<()> {
                 .query_count(2),
             None,
         )?;
-        let gate = dev.create_event(&Default::default(), None)?;
         let done = dev.create_fence(&Default::default(), None)?;
         dev.reset_query_pool(queries, 0, 2);
+        let mut values = [[u64::MAX; 2]; 2];
+        let flags = Flags::TYPE_64 | Flags::WITH_AVAILABILITY;
+        assert_eq!(
+            dev.get_query_pool_results(queries, 0, &mut values, flags),
+            Err(vk::Result::NOT_READY)
+        );
+        assert_eq!(values, [[u64::MAX, 0]; 2]);
         dev.begin_command_buffer(
             secondary,
             &vk::CommandBufferBeginInfo::default().inheritance_info(&Default::default()),
@@ -261,15 +147,6 @@ fn a_host_signal_resumes_the_damn_secondary_at_its_wait() -> VkResult<()> {
             vk::PipelineStageFlagBits::TOP_OF_PIPE,
             queries,
             0,
-        );
-        dev.cmd_wait_events(
-            secondary,
-            &[gate],
-            vk::PipelineStageFlags::HOST,
-            vk::PipelineStageFlags::ALL_COMMANDS,
-            &[],
-            &[],
-            &[],
         );
         dev.cmd_write_timestamp2(
             secondary,
@@ -286,25 +163,13 @@ fn a_host_signal_resumes_the_damn_secondary_at_its_wait() -> VkResult<()> {
             &[vk::SubmitInfo::default().command_buffers(&[primary])],
             done,
         )?;
-        assert!(!dev.get_fence_status(done)?);
-        let mut values = [[u64::MAX; 2]; 2];
-        let flags = Flags::TYPE_64 | Flags::WITH_AVAILABILITY;
-        assert_eq!(
-            dev.get_query_pool_results(queries, 0, &mut values, flags),
-            Err(vk::Result::NOT_READY)
-        );
-        assert_eq!(values[0][1], 1);
-        assert_eq!(values[1], [u64::MAX, 0]);
-        let first = values[0];
-        dev.set_event(gate)?;
         dev.get_query_pool_results(queries, 0, &mut values, flags | Flags::WAIT)?;
-        assert_eq!(values[0], first);
+        assert_eq!(values[0][1], 1);
         assert_eq!(values[1][1], 1);
-        assert!(values[1][0] >= first[0]);
+        assert!(values[1][0] >= values[0][0]);
         dev.wait_for_fences(&[done], true, u64::MAX)?;
         dev.trim_command_pool(pool, vk::CommandPoolTrimFlags::empty());
         dev.destroy_fence(done, None);
-        dev.destroy_event(gate, None);
         dev.destroy_query_pool(queries, None);
         dev.destroy_command_pool(pool, None);
         dev.destroy_device(None);

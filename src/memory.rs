@@ -1,373 +1,15 @@
-//! Host-coherent memory; keep suballocations as byte ranges until execution
+//! Picture planes over Mesa's mapped suballocations; offsets and row pitches are in bytes
 
-use crate::abi::{Allocator, Object, array, fill};
-use crate::profile::{self, Layout as ImageLayout, Profile};
+use crate::profile::Layout as ImageLayout;
 use lye::{VkResult, vk};
-use std::alloc::{Layout, alloc_zeroed, dealloc};
-use std::{ffi::c_void, ptr::NonNull, sync::OnceLock};
 
-const ALIGN: usize = 64;
 const BOUNDS: vk::Result = vk::Result::ERROR_VALIDATION_FAILED_EXT;
-
-pub struct Allocation {
-    data: NonNull<u8>,
-    layout: Layout,
-}
-
-impl Drop for Allocation {
-    fn drop(&mut self) {
-        unsafe { dealloc(self.data.as_ptr(), self.layout) };
-    }
-}
-
-impl Object for vk::DeviceMemory {
-    type Data = Allocation;
-}
-
-pub unsafe extern "system" fn allocate(
-    _: vk::Device,
-    info: *const vk::MemoryAllocateInfo,
-    _: Allocator,
-    out: *mut vk::DeviceMemory,
-) -> vk::Result {
-    let size = unsafe { (*info).allocation_size };
-    if size == 0 || size > crate::device::HEAP_SIZE {
-        return vk::Result::ERROR_OUT_OF_DEVICE_MEMORY;
-    }
-    let Ok(layout) = Layout::from_size_align(size as usize, ALIGN) else {
-        return vk::Result::ERROR_OUT_OF_DEVICE_MEMORY;
-    };
-    let Some(data) = NonNull::new(unsafe { alloc_zeroed(layout) }) else {
-        return vk::Result::ERROR_OUT_OF_HOST_MEMORY;
-    };
-    unsafe { out.write(vk::DeviceMemory::allocate(Allocation { data, layout })) };
-    vk::Result::SUCCESS
-}
-
-pub unsafe extern "system" fn free(device: vk::Device, memory: vk::DeviceMemory, _: Allocator) {
-    unsafe { memory.destroy_child(device) };
-}
-
-pub unsafe extern "system" fn map(
-    _: vk::Device,
-    memory: vk::DeviceMemory,
-    offset: u64,
-    size: u64,
-    _: vk::MemoryMapFlags,
-    out: *mut *mut c_void,
-) -> vk::Result {
-    let allocation = unsafe { memory.get() };
-    let capacity = allocation.layout.size() as u64;
-    if offset >= capacity || (size != vk::WHOLE_SIZE && size > capacity - offset) {
-        return vk::Result::ERROR_MEMORY_MAP_FAILED;
-    }
-    unsafe { out.write(allocation.data.as_ptr().add(offset as usize).cast()) };
-    vk::Result::SUCCESS
-}
-
-pub unsafe extern "system" fn unmap(_: vk::Device, _: vk::DeviceMemory) {}
-pub unsafe extern "system" fn coherent(
-    _: vk::Device,
-    _: u32,
-    _: *const vk::MappedMemoryRange,
-) -> vk::Result {
-    vk::Result::SUCCESS
-}
-
-pub struct Storage {
-    size: u64,
-    binding: OnceLock<(vk::DeviceMemory, u64)>,
-}
-
-impl Storage {
-    fn new(size: u64) -> Self {
-        Self {
-            size,
-            binding: OnceLock::new(),
-        }
-    }
-
-    fn requirements(&self) -> vk::MemoryRequirements {
-        vk::MemoryRequirements {
-            size: self.size,
-            alignment: ALIGN as u64,
-            memory_type_bits: 1,
-        }
-    }
-
-    unsafe fn requirements2(&self, out: *mut vk::MemoryRequirements2) {
-        unsafe {
-            (*out).memory_requirements = self.requirements();
-            fill((*out).p_next, vk::MemoryDedicatedRequirements::default());
-        }
-    }
-
-    unsafe fn bind(&self, memory: vk::DeviceMemory, offset: u64) -> vk::Result {
-        let capacity = unsafe { memory.get() }.layout.size() as u64;
-        if !offset.is_multiple_of(ALIGN as u64)
-            || offset > capacity
-            || self.size > capacity - offset
-            || self.binding.set((memory, offset)).is_err()
-        {
-            return BOUNDS;
-        }
-        vk::Result::SUCCESS
-    }
-
-    // Only borrow the region involved in the transfer; gpu-allocator packs many resources together
-    pub(crate) unsafe fn region(&self, offset: u64, size: u64) -> VkResult<*mut [u8]> {
-        let &(memory, base) = self.binding.get().ok_or(BOUNDS)?;
-        let available = self.size.checked_sub(offset).ok_or(BOUNDS)?;
-        let len = if size == vk::WHOLE_SIZE {
-            available
-        } else {
-            size
-        };
-        if len > available {
-            return Err(BOUNDS);
-        }
-        let ptr = unsafe { memory.get().data.as_ptr().add((base + offset) as usize) };
-        Ok(std::ptr::slice_from_raw_parts_mut(ptr, len as usize))
-    }
-}
 
 #[derive(Clone, Copy)]
 pub struct Bitstream {
     pub buffer: vk::Buffer,
     pub offset: u64,
     pub size: u64,
-}
-
-impl Bitstream {
-    pub unsafe fn bytes(self) -> VkResult<*mut [u8]> {
-        unsafe { self.buffer.get().region(self.offset, self.size) }
-    }
-}
-
-impl Object for vk::Buffer {
-    type Data = Storage;
-}
-
-pub unsafe extern "system" fn create_buffer(
-    _: vk::Device,
-    info: *const vk::BufferCreateInfo,
-    _: Allocator,
-    out: *mut vk::Buffer,
-) -> vk::Result {
-    let info = unsafe { &*info };
-    use vk::BufferUsageFlags as F;
-    if info.size > crate::device::HEAP_SIZE {
-        return vk::Result::ERROR_OUT_OF_DEVICE_MEMORY;
-    }
-    if info
-        .usage
-        .intersects(F::VIDEO_ENCODE_DST_KHR | F::VIDEO_ENCODE_SRC_KHR)
-        && !crate::encode::available()
-    {
-        return vk::Result::ERROR_FEATURE_NOT_PRESENT;
-    }
-    unsafe { out.write(vk::Buffer::allocate(Storage::new(info.size))) };
-    vk::Result::SUCCESS
-}
-
-pub unsafe extern "system" fn destroy_buffer(device: vk::Device, buffer: vk::Buffer, _: Allocator) {
-    unsafe { buffer.destroy_child(device) };
-}
-
-pub unsafe extern "system" fn buffer_requirements(
-    _: vk::Device,
-    buffer: vk::Buffer,
-    out: *mut vk::MemoryRequirements,
-) {
-    unsafe { out.write(buffer.get().requirements()) };
-}
-
-pub unsafe extern "system" fn buffer_requirements2(
-    _: vk::Device,
-    info: *const vk::BufferMemoryRequirementsInfo2,
-    out: *mut vk::MemoryRequirements2,
-) {
-    unsafe { (*info).buffer.get().requirements2(out) };
-}
-
-pub unsafe extern "system" fn bind_buffer(
-    _: vk::Device,
-    buffer: vk::Buffer,
-    memory: vk::DeviceMemory,
-    offset: u64,
-) -> vk::Result {
-    unsafe { buffer.get().bind(memory, offset) }
-}
-
-pub unsafe extern "system" fn bind_buffers(
-    device: vk::Device,
-    n: u32,
-    infos: *const vk::BindBufferMemoryInfo,
-) -> vk::Result {
-    for i in unsafe { array(infos, n) } {
-        let result = unsafe { bind_buffer(device, i.buffer, i.memory, i.memory_offset) };
-        if result != vk::Result::SUCCESS {
-            return result;
-        }
-    }
-    vk::Result::SUCCESS
-}
-
-pub struct Image {
-    storage: Storage,
-    layout: ImageLayout,
-    width: usize,
-    height: usize,
-    layers: u32,
-}
-
-impl Image {
-    unsafe fn new(i: &vk::ImageCreateInfo) -> VkResult<Self> {
-        let vk::Extent3D {
-            width,
-            height,
-            depth,
-        } = i.extent;
-        let Some(layout) = ImageLayout::from_format(i.format) else {
-            return Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED);
-        };
-        match unsafe { Profile::picture_layout(i.p_next) } {
-            Ok(Some(requested)) if layout != requested => {
-                return Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED);
-            }
-            Err(error) => return Err(error),
-            _ => (),
-        }
-        if i.image_type != vk::ImageType::TYPE_2D
-            || i.tiling != vk::ImageTiling::OPTIMAL
-            || !profile::supports_flags(i.flags)
-            || !layout.usage().contains(i.usage)
-            || depth != 1
-            || i.mip_levels != 1
-            || i.samples != vk::SampleCountFlagBits::TYPE_1
-            || !(1..=profile::MAX_LAYERS).contains(&i.array_layers)
-            || width.max(height) > profile::MAX_SIDE
-            || width.min(height) == 0
-            || (width | height) % 2 != 0
-        {
-            return Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED);
-        }
-        let size = u64::from(width * height) * layout.bytes_per_sample() as u64 * 3 / 2
-            * u64::from(i.array_layers);
-        if size > crate::device::HEAP_SIZE {
-            return Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
-        }
-        Ok(Self {
-            layout,
-            storage: Storage::new(size),
-            width: width as usize,
-            height: height as usize,
-            layers: i.array_layers,
-        })
-    }
-
-    fn layer_size(&self) -> u64 {
-        self.storage.size / u64::from(self.layers)
-    }
-
-    fn pitch(&self) -> usize {
-        self.width * self.layout.bytes_per_sample()
-    }
-    fn luma_len(&self) -> usize {
-        self.pitch() * self.height
-    }
-    unsafe fn layer(&self, layer: u32) -> VkResult<*mut [u8]> {
-        if layer >= self.layers {
-            return Err(BOUNDS);
-        }
-        let size = self.layer_size();
-        unsafe { self.storage.region(size * u64::from(layer), size) }
-    }
-}
-
-impl Object for vk::Image {
-    type Data = Image;
-}
-impl Object for vk::ImageView {
-    type Data = (vk::Image, u32);
-}
-
-pub unsafe extern "system" fn create_image(
-    _: vk::Device,
-    info: *const vk::ImageCreateInfo,
-    _: Allocator,
-    out: *mut vk::Image,
-) -> vk::Result {
-    let i = unsafe { &*info };
-    let image = match unsafe { Image::new(i) } {
-        Ok(image) => image,
-        Err(error) => return error,
-    };
-    unsafe { out.write(vk::Image::allocate(image)) };
-    vk::Result::SUCCESS
-}
-
-pub unsafe extern "system" fn destroy_image(device: vk::Device, image: vk::Image, _: Allocator) {
-    unsafe { image.destroy_child(device) };
-}
-
-pub unsafe extern "system" fn image_requirements(
-    _: vk::Device,
-    image: vk::Image,
-    out: *mut vk::MemoryRequirements,
-) {
-    unsafe { out.write(image.get().storage.requirements()) };
-}
-
-pub unsafe extern "system" fn image_requirements2(
-    _: vk::Device,
-    info: *const vk::ImageMemoryRequirementsInfo2,
-    out: *mut vk::MemoryRequirements2,
-) {
-    unsafe { (*info).image.get().storage.requirements2(out) };
-}
-
-pub unsafe extern "system" fn bind_image(
-    _: vk::Device,
-    image: vk::Image,
-    memory: vk::DeviceMemory,
-    offset: u64,
-) -> vk::Result {
-    unsafe { image.get().storage.bind(memory, offset) }
-}
-
-pub unsafe extern "system" fn bind_images(
-    device: vk::Device,
-    n: u32,
-    infos: *const vk::BindImageMemoryInfo,
-) -> vk::Result {
-    for i in unsafe { array(infos, n) } {
-        let result = unsafe { bind_image(device, i.image, i.memory, i.memory_offset) };
-        if result != vk::Result::SUCCESS {
-            return result;
-        }
-    }
-    vk::Result::SUCCESS
-}
-
-pub unsafe extern "system" fn create_view(
-    _: vk::Device,
-    info: *const vk::ImageViewCreateInfo,
-    _: Allocator,
-    out: *mut vk::ImageView,
-) -> vk::Result {
-    let i = unsafe { &*info };
-    unsafe {
-        out.write(vk::ImageView::allocate((
-            i.image,
-            i.subresource_range.base_array_layer,
-        )))
-    };
-    vk::Result::SUCCESS
-}
-
-pub unsafe extern "system" fn destroy_view(device: vk::Device, view: vk::ImageView, _: Allocator) {
-    unsafe { view.destroy_child(device) };
 }
 
 #[derive(Clone, Copy)]
@@ -403,8 +45,8 @@ pub enum Rows {
 
 #[derive(Clone, Copy, PartialEq)]
 pub struct Picture {
-    view: vk::ImageView,
-    layer: u32,
+    pub(crate) view: vk::ImageView,
+    pub(crate) layer: u32,
     extent: vk::Extent2D,
 }
 
@@ -419,35 +61,78 @@ impl Picture {
             extent: info.coded_extent,
         })
     }
+}
 
-    unsafe fn resolve<'a>(self) -> VkResult<(&'a Image, *mut [u8])> {
-        let &(image, base) = unsafe { self.view.get() };
-        let image = unsafe { image.get() };
-        let data = unsafe { image.layer(base.checked_add(self.layer).ok_or(BOUNDS)?)? };
-        Ok((image, data))
-    }
+pub(crate) struct Planes {
+    layout: ImageLayout,
+    width: usize,
+    height: usize,
+    y: *mut [u8],
+    uv: *mut [u8],
+    pitch: [usize; 2],
+}
 
-    pub unsafe fn input<'a>(self, visible: vk::Extent2D) -> VkResult<Nv12<'a>> {
-        let (image, data) = unsafe { self.resolve()? };
-        if image.layout != ImageLayout::Nv12
-            || visible.width > self.extent.width
-            || visible.height > self.extent.height
-            || self.extent.width as usize > image.width
-            || self.extent.height as usize > image.height
-        {
+impl Planes {
+    pub(crate) fn new(
+        data: *mut [u8],
+        layout: ImageLayout,
+        width: usize,
+        height: usize,
+        offsets: [u64; 2],
+        pitches: [u64; 2],
+    ) -> VkResult<Self> {
+        let row = width.checked_mul(layout.bytes_per_sample()).ok_or(BOUNDS)?;
+        if width == 0 || height == 0 || !(width | height).is_multiple_of(2) {
             return Err(BOUNDS);
         }
-        // The chroma plane follows the full image, including any padded luma rows
-        let (y, uv) = unsafe { &*data }.split_at(image.luma_len());
-        Ok(Nv12 {
+        let plane = |i: usize, rows: usize| {
+            let start = offsets[i];
+            let pitch = pitches[i];
+            let size = pitch.checked_mul(rows as u64).ok_or(BOUNDS)?;
+            let end = start.checked_add(size).ok_or(BOUNDS)?;
+            if pitch < row as u64 || end > data.len() as u64 {
+                return Err(BOUNDS);
+            }
+            let ptr = data.cast::<u8>().wrapping_add(start as usize);
+            Ok((std::ptr::slice_from_raw_parts_mut(ptr, size as usize), end))
+        };
+        let (y, y_end) = plane(0, height)?;
+        let (uv, uv_end) = plane(1, height / 2)?;
+        if offsets[0] < uv_end && offsets[1] < y_end {
+            return Err(BOUNDS);
+        }
+        Ok(Self {
+            layout,
+            width,
+            height,
             y,
             uv,
-            stride: image.width,
+            pitch: pitches.map(|p| p as usize),
         })
     }
 
-    pub unsafe fn write(self, frame: Planar, rows: Rows) -> VkResult<()> {
-        let (image, data) = unsafe { self.resolve()? };
+    pub(crate) unsafe fn input<'a>(
+        self,
+        picture: Picture,
+        visible: vk::Extent2D,
+    ) -> VkResult<Nv12<'a>> {
+        if self.layout != ImageLayout::Nv12
+            || self.pitch[0] != self.pitch[1]
+            || visible.width > picture.extent.width
+            || visible.height > picture.extent.height
+            || picture.extent.width as usize > self.width
+            || picture.extent.height as usize > self.height
+        {
+            return Err(BOUNDS);
+        }
+        Ok(Nv12 {
+            y: unsafe { &*self.y },
+            uv: unsafe { &*self.uv },
+            stride: self.pitch[0],
+        })
+    }
+
+    pub(crate) unsafe fn write(self, picture: Picture, frame: Planar, rows: Rows) -> VkResult<()> {
         let (layout, width, height) = match frame {
             Planar::I420 { width, height, .. } => (ImageLayout::Nv12, width, height),
             Planar::I010 { width, height, .. } => (ImageLayout::P010, width, height),
@@ -458,23 +143,23 @@ impl Picture {
             Rows::BottomField => (1, 2),
         };
         let chroma_height = height.div_ceil(2);
-        if layout != image.layout
-            || width > image.width
-            || height * step > image.height
-            || chroma_height * step > image.height / 2
-            || width > self.extent.width as usize
-            || height > self.extent.height as usize
+        if layout != self.layout
+            || width > self.width
+            || height > self.height / step
+            || chroma_height > self.height / 2 / step
+            || width > picture.extent.width as usize
+            || height > picture.extent.height as usize
         {
             return Err(BOUNDS);
         }
-        let (y, uv) = unsafe { &mut *data }.split_at_mut(image.luma_len());
+        let (y, uv) = unsafe { (&mut *self.y, &mut *self.uv) };
         let y = y
-            .chunks_exact_mut(image.pitch())
+            .chunks_exact_mut(self.pitch[0])
             .skip(first)
             .step_by(step)
             .take(height);
         let uv = uv
-            .chunks_exact_mut(image.pitch())
+            .chunks_exact_mut(self.pitch[1])
             .skip(first)
             .step_by(step)
             .take(chroma_height);
@@ -522,12 +207,3 @@ impl Picture {
         Ok(())
     }
 }
-
-mod transfer;
-pub use transfer::{Direction, Transfer};
-
-mod requirements;
-pub use requirements::{
-    commitment, device_buffer_requirements, device_image_requirements, device_sparse_requirements,
-    sparse_requirements, sparse_requirements2, subresource_layout,
-};

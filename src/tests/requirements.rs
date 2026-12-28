@@ -1,69 +1,7 @@
 use super::{Client, TaggedStructure, vk};
 
-fn query(call: impl FnOnce(&mut vk::MemoryRequirements2)) -> vk::MemoryRequirements {
-    let mut dedicated = vk::MemoryDedicatedRequirements::default()
-        .prefers_dedicated_allocation(true)
-        .requires_dedicated_allocation(true);
-    let mut out = vk::MemoryRequirements2::default().push(&mut dedicated);
-    call(&mut out);
-    let requirements = out.memory_requirements;
-    assert_eq!(dedicated.prefers_dedicated_allocation, vk::FALSE);
-    assert_eq!(dedicated.requires_dedicated_allocation, vk::FALSE);
-    requirements
-}
-
 #[test]
-fn the_damn_heap_limit_applies_to_allocations_and_resources() -> lye::VkResult<()> {
-    let c = Client::new();
-    unsafe {
-        let size = c
-            .instance
-            .get_physical_device_memory_properties(c.physical)
-            .memory_heaps[0]
-            .size;
-        let queues = [vk::DeviceQueueCreateInfo::default().queue_priorities(&[1.])];
-        let dev = c.instance.create_device(
-            c.physical,
-            &vk::DeviceCreateInfo::default().queue_create_infos(&queues),
-            None,
-        )?;
-        let alloc = vk::MemoryAllocateInfo::default().allocation_size(size + 1);
-        assert_eq!(
-            dev.allocate_memory(&alloc, None),
-            Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)
-        );
-        let info = vk::BufferCreateInfo::default()
-            .size(size)
-            .usage(vk::BufferUsageFlags::TRANSFER_SRC);
-        let buf = dev.create_buffer(&info, None)?;
-        assert_eq!(dev.get_buffer_memory_requirements(buf).size, size);
-        dev.destroy_buffer(buf, None);
-        assert_eq!(
-            dev.create_buffer(&info.size(size + 1), None),
-            Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)
-        );
-        let info = vk::ImageCreateInfo::default()
-            .image_type(vk::ImageType::TYPE_2D)
-            .format(vk::Format::G8_B8R8_2PLANE_420_UNORM)
-            .extent(vk::Extent3D {
-                width: 8192,
-                height: 8192,
-                depth: 1,
-            })
-            .mip_levels(1)
-            .array_layers(256)
-            .samples(vk::SampleCountFlagBits::TYPE_1)
-            .usage(vk::ImageUsageFlags::TRANSFER_DST);
-        assert_eq!(
-            dev.create_image(&info, None),
-            Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)
-        );
-        dev.destroy_device(None);
-    }
-    Ok(())
-}
-
-#[test]
+#[ignore = "requires the Softvideo layer over Mesa lavapipe"]
 fn the_damn_video_and_image_queries_agree_on_usage_and_flags() -> lye::VkResult<()> {
     use vk::{ImageCreateFlags as Flags, ImageUsageFlags as Usage};
     let c = Client::new();
@@ -72,7 +10,8 @@ fn the_damn_video_and_image_queries_agree_on_usage_and_flags() -> lye::VkResult<
     let profiles =
         [super::profile(vk::VideoCodecOperationFlagBitsKHR::DECODE_H264).push(&mut codec)];
     let mut list = vk::VideoProfileListInfoKHR::default().profiles(&profiles);
-    let usage = Usage::VIDEO_DECODE_DST_KHR | Usage::TRANSFER_SRC;
+    let sampled = Usage::VIDEO_DECODE_DST_KHR | Usage::TRANSFER_SRC | Usage::SAMPLED;
+    let usage = sampled | Usage::STORAGE;
     let request = vk::PhysicalDeviceVideoFormatInfoKHR::default()
         .image_usage(usage)
         .push(&mut list);
@@ -118,7 +57,16 @@ fn the_damn_video_and_image_queries_agree_on_usage_and_flags() -> lye::VkResult<
         check(info.flags(Flags::SPARSE_BINDING)),
         Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED)
     );
-    let unsupported = usage | Usage::SAMPLED;
+    check(info.usage(sampled).flags(Flags::empty()))?;
+    let storage_flags = Flags::MUTABLE_FORMAT | Flags::EXTENDED_USAGE;
+    check(info.usage(usage).flags(storage_flags))?;
+    for flags in [Flags::empty(), Flags::MUTABLE_FORMAT, Flags::EXTENDED_USAGE] {
+        assert_eq!(
+            check(info.usage(usage).flags(flags)),
+            Err(vk::Result::ERROR_IMAGE_USAGE_NOT_SUPPORTED_KHR)
+        );
+    }
+    let unsupported = usage | Usage::COLOR_ATTACHMENT;
     assert_eq!(
         unsafe {
             c.video.get_physical_device_video_format_properties_len(
@@ -136,32 +84,27 @@ fn the_damn_video_and_image_queries_agree_on_usage_and_flags() -> lye::VkResult<
 }
 
 #[test]
-fn all_three_damn_memory_queries_agree() -> lye::VkResult<()> {
+#[ignore = "requires the Softvideo layer over Mesa lavapipe"]
+fn all_three_damn_memory_queries_agree_on_video_resources() -> lye::VkResult<()> {
     let c = Client::new();
     unsafe {
-        let queues = [vk::DeviceQueueCreateInfo::default().queue_priorities(&[1.])];
-        let dev = c.instance.create_device(
-            c.physical,
-            &vk::DeviceCreateInfo::default().queue_create_infos(&queues),
-            None,
-        )?;
+        let dev = c.profile_independent_device()?;
         let info = vk::BufferCreateInfo::default()
             .size(1023)
-            .usage(vk::BufferUsageFlags::TRANSFER_SRC);
+            .flags(vk::BufferCreateFlags::VIDEO_PROFILE_INDEPENDENT_KHR)
+            .usage(vk::BufferUsageFlags::VIDEO_DECODE_SRC_KHR);
         let request = vk::DeviceBufferMemoryRequirements::default().create_info(&info);
-        let predicted = query(|out| dev.get_device_buffer_memory_requirements(&request, out));
+        let mut predicted = vk::MemoryRequirements2::default();
+        dev.get_device_buffer_memory_requirements(&request, &mut predicted);
         let buffer = dev.create_buffer(&info, None)?;
         let actual = dev.get_buffer_memory_requirements(buffer);
-        assert_eq!(
-            (actual.size, actual.alignment, actual.memory_type_bits),
-            (1023, 64, 1)
-        );
-        assert_eq!(actual, predicted);
+        assert!(actual.size >= info.size && actual.alignment.is_power_of_two());
+        assert_ne!(actual.memory_type_bits, 0);
+        assert_eq!(actual, predicted.memory_requirements);
         let request = vk::BufferMemoryRequirementsInfo2::default().buffer(buffer);
-        assert_eq!(
-            actual,
-            query(|out| dev.get_buffer_memory_requirements2(&request, out))
-        );
+        let mut queried = vk::MemoryRequirements2::default();
+        dev.get_buffer_memory_requirements2(&request, &mut queried);
+        assert_eq!(actual, queried.memory_requirements);
         dev.destroy_buffer(buffer, None);
 
         for (format, bytes) in [
@@ -182,23 +125,27 @@ fn all_three_damn_memory_queries_agree() -> lye::VkResult<()> {
                 .mip_levels(1)
                 .array_layers(32)
                 .samples(vk::SampleCountFlagBits::TYPE_1)
-                .usage(vk::ImageUsageFlags::TRANSFER_DST);
+                .flags(vk::ImageCreateFlags::VIDEO_PROFILE_INDEPENDENT_KHR)
+                .usage(
+                    vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR | vk::ImageUsageFlags::TRANSFER_DST,
+                );
             let request = vk::DeviceImageMemoryRequirements::default().create_info(&info);
-            let predicted = query(|out| dev.get_device_image_memory_requirements(&request, out));
+            let mut predicted = vk::MemoryRequirements2::default();
+            dev.get_device_image_memory_requirements(&request, &mut predicted);
             assert_eq!(
                 dev.get_device_image_sparse_memory_requirements_len(&request),
                 0
             );
             let image = dev.create_image(&info, None)?;
             let actual = dev.get_image_memory_requirements(image);
-            assert_eq!(actual.size, 18 * (10 + 5) * bytes * 32);
-            assert_eq!((actual.alignment, actual.memory_type_bits), (64, 1));
-            assert_eq!(actual, predicted);
+            assert!(actual.size >= 18 * (10 + 5) * bytes * 32);
+            assert!(actual.alignment.is_power_of_two());
+            assert_ne!(actual.memory_type_bits, 0);
+            assert_eq!(actual, predicted.memory_requirements);
             let request = vk::ImageMemoryRequirementsInfo2::default().image(image);
-            assert_eq!(
-                actual,
-                query(|out| dev.get_image_memory_requirements2(&request, out))
-            );
+            let mut queried = vk::MemoryRequirements2::default();
+            dev.get_image_memory_requirements2(&request, &mut queried);
+            assert_eq!(actual, queried.memory_requirements);
             assert!(dev.get_image_sparse_memory_requirements(image).is_empty());
             let sparse = vk::ImageSparseMemoryRequirementsInfo2::default().image(image);
             assert_eq!(dev.get_image_sparse_memory_requirements2_len(&sparse), 0);

@@ -6,12 +6,7 @@ fn run(
 ) -> lye::VkResult<()> {
     let c = Client::new();
     unsafe {
-        let queues = [vk::DeviceQueueCreateInfo::default().queue_priorities(&[1.])];
-        let dev = c.instance.create_device(
-            c.physical,
-            &vk::DeviceCreateInfo::default().queue_create_infos(&queues),
-            None,
-        )?;
+        let dev = c.profile_independent_device()?;
         let queue = dev.get_device_queue(0, 0);
         let pool = dev.create_command_pool(&vk::CommandPoolCreateInfo::default(), None)?;
         let cmd = dev.allocate_command_buffers(
@@ -25,11 +20,16 @@ fn run(
                 .usage(vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST),
             None,
         )?;
-        let mem = dev.allocate_memory(
-            &vk::MemoryAllocateInfo::default().allocation_size(4096),
-            None,
-        )?;
-        dev.bind_buffer_memory(buf, mem, 64)?;
+        let allocate = |req: vk::MemoryRequirements| {
+            dev.allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(req.size)
+                    .memory_type_index(c.memory_type(req.memory_type_bits)),
+                None,
+            )
+        };
+        let mem = allocate(dev.get_buffer_memory_requirements(buf))?;
+        dev.bind_buffer_memory(buf, mem, 0)?;
         let image = if let Some(format) = format {
             let image = dev.create_image(
                 &vk::ImageCreateInfo::default()
@@ -43,21 +43,38 @@ fn run(
                     .mip_levels(1)
                     .array_layers(4)
                     .samples(vk::SampleCountFlagBits::TYPE_1)
-                    .usage(vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST),
+                    .flags(vk::ImageCreateFlags::VIDEO_PROFILE_INDEPENDENT_KHR)
+                    .usage(
+                        vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR
+                            | vk::ImageUsageFlags::TRANSFER_SRC
+                            | vk::ImageUsageFlags::TRANSFER_DST,
+                    ),
                 None,
             )?;
-            dev.bind_image_memory(image, mem, 2048)?;
-            Some(image)
+            let memory = allocate(dev.get_image_memory_requirements(image))?;
+            dev.bind_image_memory(image, memory, 0)?;
+            Some((image, memory))
         } else {
             None
         };
         let ptr = dev
-            .map_memory(mem, 64, 1024, vk::MemoryMapFlags::empty())?
+            .map_memory(mem, 0, 1023, vk::MemoryMapFlags::empty())?
             .cast::<u8>();
-        let initial: [u8; 1024] = std::array::from_fn(|i| (i % 251) as u8);
+        let initial: [u8; 1023] = std::array::from_fn(|i| (i % 251) as u8);
         let mut expected = initial;
         dev.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default())?;
-        record(&dev, cmd, buf, image, &mut expected);
+        record(&dev, cmd, buf, image.map(|(image, _)| image), &mut expected);
+        dev.cmd_pipeline_barrier(
+            cmd,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::HOST,
+            vk::DependencyFlags::empty(),
+            &[vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(vk::AccessFlags::HOST_READ)],
+            &[],
+            &[],
+        );
         dev.end_command_buffer(cmd)?;
         ptr.copy_from_nonoverlapping(initial.as_ptr(), initial.len());
         dev.queue_submit(
@@ -71,8 +88,9 @@ fn run(
         }
         dev.unmap_memory(mem);
         dev.destroy_command_pool(pool, None);
-        if let Some(image) = image {
+        if let Some((image, memory)) = image {
             dev.destroy_image(image, None);
+            dev.free_memory(memory, None);
         }
         dev.destroy_buffer(buf, None);
         dev.free_memory(mem, None);
@@ -98,6 +116,7 @@ unsafe fn barrier(dev: &lye::Device, cmd: vk::CommandBuffer) {
 }
 
 #[test]
+#[ignore = "requires the Softvideo layer over Mesa lavapipe"]
 fn copies_the_damn_recorded_bytes_and_leaves_partial_words_alone() -> lye::VkResult<()> {
     run(None, |dev, cmd, buf, _, expected| unsafe {
         let mut data = [9, 7, 5, 3];
@@ -156,6 +175,7 @@ fn copies_the_damn_recorded_bytes_and_leaves_partial_words_alone() -> lye::VkRes
 }
 
 #[test]
+#[ignore = "requires the Softvideo layer over Mesa lavapipe"]
 fn copies_both_damn_planes_with_padding_and_array_layers() -> lye::VkResult<()> {
     for (format, sample) in [
         (vk::Format::G8_B8R8_2PLANE_420_UNORM, 1),

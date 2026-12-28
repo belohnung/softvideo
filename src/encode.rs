@@ -50,19 +50,6 @@ pub(crate) fn min_qp() -> i32 {
     MIN_QP
 }
 
-pub(crate) fn driver_info() -> &'static std::ffi::CStr {
-    #[cfg(feature = "openh264-source")]
-    {
-        c"rust_h264 + OpenH264 (source) + libvpx"
-    }
-    #[cfg(not(feature = "openh264-source"))]
-    match &*BACKEND {
-        Backend::System { .. } => c"rust_h264 + OpenH264 (system) + libvpx",
-        Backend::Cisco(_) => c"rust_h264 + OpenH264 (Cisco) + libvpx",
-        Backend::Disabled | Backend::Unavailable => c"rust_h264 + libvpx",
-    }
-}
-
 pub(crate) fn available() -> bool {
     library().is_ok()
 }

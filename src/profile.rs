@@ -1,12 +1,10 @@
 //! The same profile checks serve discovery, format queries and session creation
 
-use crate::abi::{array, fill, find};
-use crate::device::extension;
+use crate::abi::{array, extension, fill, find};
 use lye::{VkResult, video, vk};
 
 pub const MAX_SIDE: u32 = 8192;
 pub const H264_MAX_SIDE: u32 = 4096;
-pub const MAX_LAYERS: u32 = 256;
 
 pub fn image_flags() -> vk::ImageCreateFlags {
     vk::ImageCreateFlags::MUTABLE_FORMAT
@@ -55,13 +53,17 @@ impl Layout {
 
     pub fn usage(self) -> vk::ImageUsageFlags {
         use vk::ImageUsageFlags as F;
-        let decode =
-            F::TRANSFER_SRC | F::TRANSFER_DST | F::VIDEO_DECODE_DST_KHR | F::VIDEO_DECODE_DPB_KHR;
+        let common = F::TRANSFER_SRC
+            | F::TRANSFER_DST
+            | F::SAMPLED
+            | F::VIDEO_DECODE_DST_KHR
+            | F::VIDEO_DECODE_DPB_KHR;
         match self {
             Self::Nv12 if crate::encode::available() => {
-                decode | F::VIDEO_ENCODE_SRC_KHR | F::VIDEO_ENCODE_DPB_KHR
+                common | F::STORAGE | F::VIDEO_ENCODE_SRC_KHR | F::VIDEO_ENCODE_DPB_KHR
             }
-            _ => decode,
+            Self::Nv12 => common | F::STORAGE,
+            Self::P010 => common,
         }
     }
 }
@@ -346,7 +348,8 @@ pub unsafe extern "system" fn formats(
         Ok(None) => Layout::Nv12,
         Err(error) => return error,
     };
-    if !layout.usage().contains(info.image_usage) {
+    let usage = layout.usage();
+    if !usage.contains(info.image_usage) {
         return vk::Result::ERROR_IMAGE_USAGE_NOT_SUPPORTED_KHR;
     }
     unsafe {
@@ -363,7 +366,7 @@ pub unsafe extern "system" fn formats(
                 .image_create_flags(image_flags())
                 .image_type(vk::ImageType::TYPE_2D)
                 .image_tiling(vk::ImageTiling::OPTIMAL)
-                .image_usage_flags(layout.usage()),
+                .image_usage_flags(usage),
             );
         }
         count.write(1);

@@ -15,13 +15,16 @@ jobs:
     env:
       XDG_RUNTIME_DIR: /tmp/softvideo-runtime
       XDG_DATA_HOME: /tmp/softvideo-runtime/data
+      VK_DRIVER_FILES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+      VK_INSTANCE_LAYERS: VK_LAYER_SOFTVIDEO_video
     steps:
-      - name: Install build tools and Vulkan loader
+      - name: Install build tools, the Vulkan loader and Mesa lavapipe
         run: |
           mkdir -m 700 "$XDG_RUNTIME_DIR"
           dnf install -y --setopt=tsflags= --setopt=install_weak_deps=False \
             git-core cargo clippy rustfmt rust-src gcc-c++ vulkan-loader vulkan-tools \
-            python3 tar gzip findutils diffutils
+            mesa-vulkan-drivers glslc python3 tar gzip findutils diffutils
+          test -f "$VK_DRIVER_FILES"
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
@@ -39,6 +42,8 @@ jobs:
           cmp openh264.py source/openh264.py
           ./openh264.py license | cmp - source/vendor/openh264-sys2-*/tests/reference/BINARY_LICENSE.txt
           test "$(find . -type f -name '*.so*')" = ./libsoftvideo.so
+          test "$(find . -path ./source -prune -o -name '*.json' -print)" = ./layer/softvideo.json
+          test "$(nm -D --defined-only --format=just-symbols libsoftvideo.so | grep '^vk')" = vkNegotiateLoaderLayerInterfaceVersion
           nm libsoftvideo.so > "$XDG_RUNTIME_DIR/symbols"
           if grep -E ' Wels(Create|Destroy)SVCEncoder$' "$XDG_RUNTIME_DIR/symbols"; then exit 1; fi
           cmp licenses/openh264/LICENSE source/vendor/openh264-sys2-*/upstream/LICENSE
@@ -50,18 +55,16 @@ jobs:
           source packaging/build-env.sh
           cargo build --frozen --release
           cmp target/release/libsoftvideo.so ../libsoftvideo.so
-      - name: Test the decode-only bundle and per-user Cisco installation
+      - name: Test the decode-only layer and per-user Cisco installation
         working-directory: target/check/source
         run: |
           export CARGO_HOME="$XDG_RUNTIME_DIR/cargo"
           source packaging/build-env.sh
-          export VK_DRIVER_FILES="$PWD/../softvideo.json"
+          export VK_LAYER_PATH="$PWD/../layer"
           python3 -B -m unittest discover -s packaging
-          cargo test --frozen --release
-          SOFTVIDEO_QUEUES=compat cargo test --frozen --release tests::queues
-          SOFTVIDEO_QUEUES=unknown cargo test --frozen --release tests::queues
+          cargo test --frozen --release -- --include-ignored
           vulkaninfo --show-video-props > target/profiles.txt
-          grep -F 'Softvideo (CPU)' target/profiles.txt
+          grep -F 'llvmpipe' target/profiles.txt
           grep -Fx 'Video Profiles: count = 8' target/profiles.txt
           test ! -e "$XDG_DATA_HOME/softvideo/openh264"
           ../openh264.py enable cisco
@@ -70,23 +73,23 @@ jobs:
           grep -Fx 'Video Profiles: count = 11' target/profiles.txt
           grep -F 'H.264 Encode (4:2:0 8-bit) High' target/profiles.txt
           grep -E 'minQp += 12$' target/profiles.txt
-          cargo test --frozen --release
+          cargo test --frozen --release -- --include-ignored
       - name: Test installed OpenH264, 10-bit VP9 and encoder selection
         working-directory: target/check/source
         run: |
           dnf install -y libvpx openh264
           export CARGO_HOME="$XDG_RUNTIME_DIR/cargo"
           source packaging/build-env.sh
-          export VK_DRIVER_FILES="$PWD/../softvideo.json"
+          export VK_LAYER_PATH="$PWD/../layer"
           XDG_DATA_HOME="$XDG_RUNTIME_DIR/fresh" vulkaninfo --show-video-props > target/profiles.txt
           grep -Fx 'Video Profiles: count = 12' target/profiles.txt
           ../openh264.py enable system
-          cargo test --frozen --release
+          cargo test --frozen --release -- --include-ignored
           ../openh264.py disable
           vulkaninfo --show-video-props > target/profiles.txt
           grep -Fx 'Video Profiles: count = 9' target/profiles.txt
           grep -F 'VP9 Decode (4:2:0 10-bit) Profile 2' target/profiles.txt
-          cargo test --frozen --release
+          cargo test --frozen --release -- --include-ignored
           ../openh264.py enable cisco
           vulkaninfo --show-video-props > target/profiles.txt
           grep -Fx 'Video Profiles: count = 12' target/profiles.txt
@@ -99,11 +102,12 @@ jobs:
         run: |
           export CARGO_HOME="$XDG_RUNTIME_DIR/cargo"
           source packaging/build-env.sh
-          cargo test --frozen --release --features openh264-source
-          SOFTVIDEO_QUEUES=compat cargo test --frozen --release --features openh264-source
+          export VK_LAYER_PATH="$PWD/layer"
           cargo build --frozen --release --features openh264-source
-          VK_DRIVER_FILES="$PWD/softvideo-release.json" vulkaninfo --show-video-props > target/profiles.txt
+          cargo test --frozen --release --features openh264-source -- --include-ignored
+          vulkaninfo --show-video-props > target/profiles.txt
           grep -Fx 'Video Profiles: count = 12' target/profiles.txt
+          grep -E 'minQp += 12$' target/profiles.txt
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           path: target/dist/softvideo-*.tar.gz

@@ -1,0 +1,11 @@
+#version 450
+layout(local_size_x = 4, local_size_y = 4) in;
+layout(binding=0,r8) uniform readonly image2D y;
+layout(binding=1,rg8) uniform readonly image2D uv;
+layout(binding=2,r8) uniform writeonly image2D small_y;
+layout(binding=3,rg8) uniform writeonly image2D small_uv;
+void main() {
+    ivec2 dst = ivec2(gl_GlobalInvocationID.xy);
+    imageStore(small_y,dst,imageLoad(y, 2 * dst));
+    if(all(lessThan(dst,imageSize(small_uv)))) imageStore(small_uv,dst,imageLoad(uv, 2 * dst));
+}

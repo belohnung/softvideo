@@ -1,24 +1,18 @@
 //! Vulkan loader ABI and object lifetimes; all entry points require valid Vulkan arguments
 
 use lye::{Handle, TaggedStructure, vk};
-use std::{cell::UnsafeCell, ffi::c_void, slice};
+use std::{
+    ffi::{CStr, c_void},
+    slice,
+};
 
 pub type Allocator<'a> = *const vk::AllocationCallbacks<'a>;
 
-// vk_icd.h: the loader replaces the first word of dispatchable handles
-#[repr(C)]
-pub struct Dispatch<T> {
-    loader: UnsafeCell<usize>,
-    pub data: T,
-}
-
-impl<T> Dispatch<T> {
-    pub fn new(data: T) -> Self {
-        Self {
-            loader: UnsafeCell::new(0x01cd_c0de),
-            data,
-        }
-    }
+pub fn extension((name, version): (&CStr, u32)) -> vk::ExtensionProperties {
+    vk::ExtensionProperties::default()
+        .spec_version(version)
+        .extension_name(name)
+        .unwrap()
 }
 
 // One concrete object type per handle; only the owner may take it back
@@ -32,21 +26,6 @@ pub trait Object: Handle + Copy {
     /// SAFETY: a live handle for the duration of the borrow
     unsafe fn get<'a>(self) -> &'a Self::Data {
         unsafe { &*(self.as_raw() as *const Self::Data) }
-    }
-
-    /// SAFETY: externally synchronized by the Vulkan caller
-    unsafe fn exclusive<'a>(self) -> &'a mut Self::Data {
-        unsafe { &mut *(self.as_raw() as *mut Self::Data) }
-    }
-
-    /// SAFETY: a live parent device; child lifetime ends here
-    unsafe fn destroy_child(self, device: vk::Device) {
-        if !self.is_null() {
-            unsafe {
-                crate::device::private::retire(device, self);
-                self.destroy();
-            }
-        }
     }
 
     /// SAFETY: a matching allocation; no outstanding references

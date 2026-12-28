@@ -7,13 +7,13 @@ name="softvideo-$version-linux-x86_64"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 bundle="$work/$name"
-mkdir -p "$bundle/source/.cargo" "$bundle/source/packaging" target/dist
-cp -r .github .gitignore Cargo.toml Cargo.lock README.md softvideo{,-release}.json \
-    LICENSE openh264.py src "$bundle/source/"
+mkdir -p "$bundle/source/.cargo" "$bundle/source/packaging" "$bundle/layer" target/dist
+sed 's|\.\./target/release/libsoftvideo\.so|../libsoftvideo.so|' layer/softvideo.json > "$bundle/layer/softvideo.json"
+cp -r .github .gitignore Cargo.toml Cargo.lock README.md \
+    LICENSE openh264.py layer src "$bundle/source/"
 cp -r packaging/{*.py,*.sh,NOTICES.md,licenses} "$bundle/source/packaging/"
 cp LICENSE openh264.py "$bundle/"
 sed 's|(src/|(source/src/|g' README.md > "$bundle/README.md"
-sed 's|\./target/release/libsoftvideo\.so|./libsoftvideo.so|' softvideo-release.json > "$bundle/softvideo.json"
 
 (
     cd "$bundle/source"

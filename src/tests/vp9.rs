@@ -7,7 +7,7 @@ const EXTENT: vk::Extent2D = vk::Extent2D {
 };
 
 // Two lossless 32x24 red frames; ffmpeg -c:v libvpx-vp9 -lossless 1, IVF headers removed
-const KEY: &[u8] = &[
+pub(super) const KEY: &[u8] = &[
     0x82, 0x49, 0x83, 0x42, 0, 1, 0xf0, 1, 0x76, 0, 0x38, 0x24, 0x1c, 0x18, 0, 0, 0, 0x20, 0, 0,
     0x10, 0xdf, 0xff, 0xff, 0xc8, 0xd7, 0x80, 0, 2, 3, 0xff, 0xff, 0xff, 0x67, 0xe4, 0x0d, 0x5f,
     0xff, 0xff, 0xfe, 0xd9, 0x18, 0, 0,
@@ -17,6 +17,7 @@ const DELTA: &[u8] = &[
 ];
 
 #[test]
+#[ignore = "requires the Softvideo layer over Mesa lavapipe"]
 fn vp9_returns_the_whole_damn_nv12_picture_on_submit() -> lye::VkResult<()> {
     vp9_roundtrip(KEY, DELTA, vk::VP9Profile::TYPE_0)
 }
@@ -46,6 +47,7 @@ fn a_bad_packet_discards_the_damn_vp9_references() -> lye::VkResult<()> {
 }
 
 #[test]
+#[ignore = "requires the Softvideo layer over Mesa lavapipe"]
 fn vp9_preserves_the_low_damn_bits_in_p010() -> lye::VkResult<()> {
     // Lossless libvpx-vp9 yuv420p10le; deliberately use values that cannot round-trip via 8 bits
     let key = [
@@ -138,7 +140,7 @@ fn vp9_roundtrip(key: &[u8], delta: &[u8], id: vk::VP9Profile) -> lye::VkResult<
         c.video
             .get_physical_device_video_format_properties(c.physical, &formats, &mut output)?;
         assert_eq!(output[0].format, format);
-        let test = Decode::new(&c, &profile, &caps, format, EXTENT)?;
+        let test = Decode::new(&c, &profile, &caps, format, EXTENT, DecodePath::Transfer)?;
         let dev = &test.dev;
         let cmd = test.cmd;
         // Corrupt the keyframe signature; the query must report failure and reset must permit recovery

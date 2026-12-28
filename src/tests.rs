@@ -1,9 +1,9 @@
-//! Exercise the real Vulkan loader without changing the environment or requiring a GPU
+//! Exercise the release layer through the Vulkan loader on Mesa lavapipe
 
 use lye::{Entry, TaggedStructure, khr, vk};
 
 struct Client {
-    _entry: Entry,
+    entry: Entry,
     instance: lye::Instance,
     physical: vk::PhysicalDevice,
     video: khr::video_queue::Instance,
@@ -11,32 +11,68 @@ struct Client {
 
 impl Client {
     fn new() -> Self {
+        Self::with_api(vk::API_VERSION_1_3)
+    }
+
+    fn with_api(api: u32) -> Self {
         let entry = unsafe { Entry::load() }.unwrap();
-        let drivers = [vk::DirectDriverLoadingInfoLUNARG::default()
-            .pfn_get_instance_proc_addr(Some(super::vk_icdGetInstanceProcAddr))];
-        let mut list = vk::DirectDriverLoadingListLUNARG::default()
-            .mode(vk::DirectDriverLoadingModeLUNARG::EXCLUSIVE)
-            .drivers(&drivers);
-        let extensions = [vk::LUNARG_DIRECT_DRIVER_LOADING_NAME.as_ptr()];
-        let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
+        let app = vk::ApplicationInfo::default().api_version(api);
+        let names = [c"VK_LAYER_SOFTVIDEO_video".as_ptr()];
         let info = vk::InstanceCreateInfo::default()
             .application_info(&app)
-            .enabled_extension_names(&extensions)
-            .push(&mut list);
+            .enabled_layer_names(&names);
         let instance = unsafe { entry.create_instance(&info, None) }.unwrap();
         let devices = unsafe { instance.enumerate_physical_devices() }.unwrap();
-        assert_eq!(devices.len(), 1);
-        let physical = devices[0];
-        let props = unsafe { instance.get_physical_device_properties(physical) };
-        assert_eq!(props.device_type, vk::PhysicalDeviceType::CPU);
-        assert_eq!(props.device_name_as_c_str().unwrap(), c"Softvideo (CPU)");
+        let &[physical] = devices.as_slice() else {
+            panic!("select only Mesa lavapipe with VK_DRIVER_FILES");
+        };
+        let mut driver = vk::PhysicalDeviceDriverProperties::default();
+        let mut props = vk::PhysicalDeviceProperties2::default().push(&mut driver);
+        unsafe { instance.get_physical_device_properties2(physical, &mut props) };
+        assert_eq!(props.properties.device_type, vk::PhysicalDeviceType::CPU);
+        assert_eq!(driver.driver_id, vk::DriverId::MESA_LLVMPIPE);
         let video = khr::video_queue::Instance::load(&entry, &instance);
         Self {
-            _entry: entry,
+            entry,
             instance,
             physical,
             video,
         }
+    }
+
+    fn memory_type(&self, bits: u32) -> u32 {
+        use vk::MemoryPropertyFlags as F;
+        let memory = unsafe {
+            self.instance
+                .get_physical_device_memory_properties(self.physical)
+        };
+        (0..memory.memory_type_count)
+            .find(|&index| {
+                bits & (1 << index) != 0
+                    && memory.memory_types[index as usize]
+                        .property_flags
+                        .contains(F::HOST_VISIBLE | F::HOST_COHERENT)
+            })
+            .expect("coherent host memory")
+    }
+
+    fn profile_independent_device(&self) -> lye::VkResult<lye::Device> {
+        let queues = [vk::DeviceQueueCreateInfo::default().queue_priorities(&[1.])];
+        let names = [
+            khr::video_queue::NAME,
+            khr::video_decode_queue::NAME,
+            khr::video_maintenance1::NAME,
+        ]
+        .map(|name| name.as_ptr());
+        let mut video =
+            vk::PhysicalDeviceVideoMaintenance1FeaturesKHR::default().video_maintenance1(true);
+        let mut maintenance = vk::PhysicalDeviceMaintenance4Features::default().maintenance4(true);
+        let info = vk::DeviceCreateInfo::default()
+            .queue_create_infos(&queues)
+            .enabled_extension_names(&names)
+            .push(&mut video)
+            .push(&mut maintenance);
+        unsafe { self.instance.create_device(self.physical, &info, None) }
     }
 }
 
@@ -55,6 +91,7 @@ fn profile<'a>(op: vk::VideoCodecOperationFlagBitsKHR) -> vk::VideoProfileInfoKH
 }
 
 #[test]
+#[ignore = "requires the Softvideo layer over Mesa lavapipe"]
 fn loader_finds_the_damn_video_profiles() {
     use vk::VideoCodecOperationFlagBitsKHR as Op;
     let c = Client::new();
@@ -189,10 +226,16 @@ mod encode;
 mod h264;
 mod queues;
 mod requirements;
+mod resize;
 mod transfer;
 mod vp9;
 
-// One compressed input and two image layers; either successive pictures or separate output and DPB
+enum DecodePath {
+    Transfer,
+    Compute,
+}
+
+// One compressed input and two image layers; successive pictures or separate output and DPB
 struct Decode<'a> {
     _client: &'a Client,
     dev: lye::Device,
@@ -219,21 +262,30 @@ impl<'a> Decode<'a> {
         caps: &vk::VideoCapabilitiesKHR,
         format: vk::Format,
         extent: vk::Extent2D,
+        path: DecodePath,
     ) -> lye::VkResult<Self> {
         unsafe {
             let queues = c
                 .instance
                 .get_physical_device_queue_family_properties(c.physical);
+            let mut required = vk::QueueFlags::VIDEO_DECODE_KHR | vk::QueueFlags::TRANSFER;
+            if matches!(path, DecodePath::Compute) {
+                required |= vk::QueueFlags::COMPUTE;
+            }
             let family = queues
                 .iter()
-                .position(|q| {
-                    q.queue_flags
-                        .contains(vk::QueueFlags::VIDEO_DECODE_KHR | vk::QueueFlags::TRANSFER)
-                })
+                .position(|q| q.queue_flags.contains(required))
                 .unwrap() as u32;
-            let queue_info = [vk::DeviceQueueCreateInfo::default()
-                .queue_family_index(family)
-                .queue_priorities(&[1.])];
+            let queue = vk::DeviceQueueCreateInfo::default().queue_priorities(&[1.]);
+            let mut queue_info = vec![queue.queue_family_index(family)];
+            if matches!(path, DecodePath::Compute) {
+                let graphics = queues
+                    .iter()
+                    .position(|q| q.queue_flags.contains(vk::QueueFlags::GRAPHICS))
+                    .unwrap() as u32;
+                assert_ne!(family, graphics);
+                queue_info.push(queue.queue_family_index(graphics));
+            }
             let names = [
                 khr::video_queue::NAME,
                 khr::video_decode_queue::NAME,
@@ -250,6 +302,14 @@ impl<'a> Decode<'a> {
                 .enabled_extension_names(&names)
                 .push(&mut feature)
                 .push(&mut sync);
+            let mut timeline =
+                vk::PhysicalDeviceTimelineSemaphoreFeatures::default().timeline_semaphore(true);
+            let shader =
+                vk::PhysicalDeviceFeatures::default().shader_storage_image_extended_formats(true);
+            let info = match path {
+                DecodePath::Compute => info.enabled_features(&shader).push(&mut timeline),
+                DecodePath::Transfer => info,
+            };
             let dev = c.instance.create_device(c.physical, &info, None)?;
             let queue = dev.get_device_queue(family, 0);
             let video = khr::video_queue::Device::load(&c.instance, &dev);
@@ -292,23 +352,47 @@ impl<'a> Decode<'a> {
                         | vk::ImageUsageFlags::TRANSFER_SRC,
                 )
                 .push(&mut list);
+            let image_info = match path {
+                DecodePath::Compute => image_info
+                    .flags(
+                        vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE,
+                    )
+                    .usage(image_info.usage | vk::ImageUsageFlags::STORAGE),
+                DecodePath::Transfer => image_info,
+            };
             let image = dev.create_image(&image_info, None)?;
-            let requirements = dev.get_image_memory_requirements(image);
+            let bitstream = dev.get_buffer_memory_requirements(buffer);
+            let pixels = dev.get_image_memory_requirements(image);
+            let buffer_offset = bitstream.alignment;
+            let image_offset = (buffer_offset + bitstream.size).next_multiple_of(pixels.alignment);
+            let memory_type = c.memory_type(bitstream.memory_type_bits & pixels.memory_type_bits);
             let memory = dev.allocate_memory(
-                &vk::MemoryAllocateInfo::default().allocation_size(4160 + requirements.size),
+                &vk::MemoryAllocateInfo::default()
+                    .memory_type_index(memory_type)
+                    .allocation_size(image_offset + pixels.size),
                 None,
             )?;
-            dev.bind_buffer_memory(buffer, memory, 64)?;
-            dev.bind_image_memory(image, memory, 4160)?;
+            dev.bind_buffer_memory(buffer, memory, buffer_offset)?;
+            dev.bind_image_memory(image, memory, image_offset)?;
             let mapped = dev
-                .map_memory(memory, 64, 4096, vk::MemoryMapFlags::empty())?
+                .map_memory(
+                    memory,
+                    buffer_offset,
+                    buffer_info.size,
+                    vk::MemoryMapFlags::empty(),
+                )?
                 .cast::<u8>();
             let range = vk::ImageSubresourceRange::default()
                 .aspect_mask(vk::ImageAspectFlags::COLOR)
                 .level_count(1)
                 .layer_count(2);
+            let mut usage = vk::ImageViewUsageCreateInfo::default().usage(
+                vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR
+                    | vk::ImageUsageFlags::VIDEO_DECODE_DPB_KHR,
+            );
             let view = dev.create_image_view(
                 &vk::ImageViewCreateInfo::default()
+                    .push(&mut usage)
                     .image(image)
                     .format(format)
                     .view_type(vk::ImageViewType::TYPE_2D_ARRAY)

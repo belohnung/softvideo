@@ -4,6 +4,7 @@ use lye::{TaggedStructure, khr, vk};
 const FORMAT: vk::Format = vk::Format::G8_B8R8_2PLANE_420_UNORM;
 
 #[test]
+#[ignore = "requires the Softvideo layer over Mesa lavapipe"]
 fn the_damn_encode_extensions_formats_and_commands_agree() {
     use vk::{FormatFeatureFlags as F, ImageUsageFlags as I};
     let c = Client::new();
@@ -46,21 +47,38 @@ fn the_damn_encode_extensions_formats_and_commands_agree() {
             }
         );
     }
-    assert_eq!(
-        crate::physical_proc(b"vkGetPhysicalDeviceVideoEncodeQualityLevelPropertiesKHR").is_some(),
-        encode
-    );
-    assert_eq!(
-        crate::device_entry(b"vkCmdEncodeVideoKHR").is_some(),
-        encode
-    );
-    assert_eq!(
-        crate::device_entry(b"vkGetEncodedVideoSessionParametersKHR").is_some(),
-        encode
-    );
+    let queues = [vk::DeviceQueueCreateInfo::default()
+        .queue_family_index(1)
+        .queue_priorities(&[1.])];
+    let mut names = vec![khr::video_queue::NAME.as_ptr()];
+    if encode {
+        names.extend([
+            khr::video_encode_queue::NAME.as_ptr(),
+            khr::video_encode_h264::NAME.as_ptr(),
+        ]);
+    }
+    let info = vk::DeviceCreateInfo::default()
+        .queue_create_infos(&queues)
+        .enabled_extension_names(&names);
+    unsafe {
+        let dev = c.instance.create_device(pd, &info, None).unwrap();
+        for name in [
+            c"vkCmdEncodeVideoKHR",
+            c"vkGetEncodedVideoSessionParametersKHR",
+        ] {
+            assert_eq!(
+                c.instance
+                    .get_device_proc_addr(dev.handle(), name)
+                    .is_some(),
+                encode
+            );
+        }
+        dev.destroy_device(None);
+    }
 }
 
 #[test]
+#[ignore = "requires the Softvideo layer over Mesa lavapipe"]
 fn the_damn_encoder_needs_a_working_backend_to_create_headers() {
     let c = Client::new();
     let queues = unsafe {
@@ -102,6 +120,21 @@ fn the_damn_encoder_needs_a_working_backend_to_create_headers() {
             .get_physical_device_video_capabilities(c.physical, &profile, &mut caps)
     }
     .unwrap();
+    let physical = khr::video_encode_queue::Instance::load(&c.entry, &c.instance);
+    let mut level = vk::VideoEncodeQualityLevelPropertiesKHR::default();
+    unsafe {
+        physical.get_physical_device_video_encode_quality_level_properties(
+            c.physical,
+            &vk::PhysicalDeviceVideoEncodeQualityLevelInfoKHR::default().video_profile(&profile),
+            &mut level,
+        )
+    }
+    .unwrap();
+    assert_eq!(
+        level.preferred_rate_control_mode,
+        vk::VideoEncodeRateControlModeFlagBitsKHR::VBR
+    );
+    assert_eq!(level.preferred_rate_control_layer_count, 1);
     let info = vk::VideoSessionCreateInfoKHR::default()
         .queue_family_index(family as u32)
         .video_profile(&profile)

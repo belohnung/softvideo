@@ -1,6 +1,7 @@
 use super::*;
 
 #[test]
+#[ignore = "requires the Softvideo layer over Mesa lavapipe"]
 fn each_damn_field_reaches_both_output_and_reference() -> lye::VkResult<()> {
     let c = Client::new();
     let mut codec = vk::VideoDecodeH264ProfileInfoKHR::default()
@@ -20,7 +21,7 @@ fn each_damn_field_reaches_both_output_and_reference() -> lye::VkResult<()> {
     unsafe {
         c.video
             .get_physical_device_video_capabilities(c.physical, &profile, &mut caps)?;
-        let test = Decode::new(&c, &profile, &caps, format, extent)?;
+        let test = Decode::new(&c, &profile, &caps, format, extent, DecodePath::Transfer)?;
         let dev = &test.dev;
         let cmd = test.cmd;
         let sequence = [vk::H264SequenceParameterSet::default()

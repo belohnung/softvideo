@@ -4,6 +4,7 @@ use crate::abi::{Allocator, Object, array, fill, find};
 use crate::{
     decode_h264,
     encode::{Encoder, Frame, Prefix, Rate},
+    layer::Memory,
     memory::{Bitstream, Picture, Planar, Rows},
     profile::{Profile, UNSUPPORTED},
     vp9,
@@ -39,56 +40,43 @@ impl Object for vk::VideoSessionKHR {
     type Data = Session;
 }
 
-pub unsafe extern "system" fn create(
-    _: vk::Device,
-    info: *const vk::VideoSessionCreateInfoKHR,
-    _: Allocator,
-    out: *mut vk::VideoSessionKHR,
-) -> vk::Result {
-    let i = unsafe { &*info };
-    let profile = match unsafe { Profile::read(&*i.p_video_profile) } {
-        Ok(profile) => profile,
-        Err(e) => return e,
-    };
-    let caps = profile.caps();
-    let max = i.max_coded_extent;
-    if !crate::device::supports(i.queue_family_index, profile.operation())
-        || i.picture_format != profile.layout().format()
-        || (i.max_dpb_slots > 0 && i.reference_picture_format != profile.layout().format())
-        || i.max_dpb_slots > caps.max_dpb_slots
-        || i.max_active_reference_pictures > caps.max_active_reference_pictures
-        || max.width < caps.min_coded_extent.width
-        || max.height < caps.min_coded_extent.height
-        || max.width > caps.max_coded_extent.width
-        || max.height > caps.max_coded_extent.height
-    {
-        return vk::Result::ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR;
+impl Session {
+    pub(crate) unsafe fn new(
+        i: &vk::VideoSessionCreateInfoKHR,
+        operations: vk::VideoCodecOperationFlagsKHR,
+    ) -> VkResult<Self> {
+        let profile = unsafe { Profile::read(&*i.p_video_profile)? };
+        let caps = profile.caps();
+        let max = i.max_coded_extent;
+        if !operations.contains(profile.operation())
+            || i.picture_format != profile.layout().format()
+            || (i.max_dpb_slots > 0 && i.reference_picture_format != profile.layout().format())
+            || i.max_dpb_slots > caps.max_dpb_slots
+            || i.max_active_reference_pictures > caps.max_active_reference_pictures
+            || max.width < caps.min_coded_extent.width
+            || max.height < caps.min_coded_extent.height
+            || max.width > caps.max_coded_extent.width
+            || max.height > caps.max_coded_extent.height
+        {
+            return Err(vk::Result::ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR);
+        }
+        let version = unsafe { &*i.p_std_header_version };
+        if version.spec_version > caps.std_header_version.spec_version
+            || version.extension_name_as_c_str()
+                != caps.std_header_version.extension_name_as_c_str()
+        {
+            return Err(vk::Result::ERROR_VIDEO_STD_VERSION_NOT_SUPPORTED_KHR);
+        }
+        Ok(Self {
+            profile,
+            max,
+            engine: Mutex::new(Engine::new(profile, max)?),
+        })
     }
-    let version = unsafe { &*i.p_std_header_version };
-    if version.spec_version > caps.std_header_version.spec_version
-        || version.extension_name_as_c_str() != caps.std_header_version.extension_name_as_c_str()
-    {
-        return vk::Result::ERROR_VIDEO_STD_VERSION_NOT_SUPPORTED_KHR;
-    }
-    let engine = match Engine::new(profile, max) {
-        Ok(e) => e,
-        Err(e) => return e,
-    };
-    let session = Session {
-        profile,
-        max,
-        engine: Mutex::new(engine),
-    };
-    unsafe { out.write(vk::VideoSessionKHR::allocate(session)) };
-    vk::Result::SUCCESS
 }
 
-pub unsafe extern "system" fn destroy(
-    device: vk::Device,
-    session: vk::VideoSessionKHR,
-    _: Allocator,
-) {
-    unsafe { session.destroy_child(device) };
+pub unsafe extern "system" fn destroy(_: vk::Device, session: vk::VideoSessionKHR, _: Allocator) {
+    unsafe { session.destroy() };
 }
 
 // Codecs allocate their own working memory
@@ -222,11 +210,11 @@ pub unsafe extern "system" fn update_parameters(
 }
 
 pub unsafe extern "system" fn destroy_parameters(
-    device: vk::Device,
+    _: vk::Device,
     params: vk::VideoSessionParametersKHR,
     _: Allocator,
 ) {
-    unsafe { params.destroy_child(device) };
+    unsafe { params.destroy() };
 }
 
 pub unsafe extern "system" fn encoded_parameters(
@@ -297,10 +285,10 @@ pub struct Targets {
 }
 
 impl Targets {
-    unsafe fn write(&self, frame: Planar, rows: Rows) -> VkResult<()> {
-        unsafe { self.output.write(frame, rows)? };
+    unsafe fn write(&self, memory: &Memory, frame: Planar, rows: Rows) -> VkResult<()> {
+        unsafe { memory.write(self.output, frame, rows)? };
         if let Some(reference) = self.distinct_reference {
-            unsafe { reference.write(frame, rows)? };
+            unsafe { memory.write(reference, frame, rows)? };
         }
         Ok(())
     }
@@ -418,7 +406,7 @@ impl Operation {
     }
 
     // SAFETY: recorded resources remain live and synchronized through submission
-    pub unsafe fn execute(&self, scope: Scope) -> VkResult<usize> {
+    pub unsafe fn execute(&self, scope: Scope, memory: &Memory) -> VkResult<usize> {
         let session = unsafe { scope.session.get() };
         let mut engine = session.engine.lock().unwrap();
         match (self, &mut *engine) {
@@ -438,9 +426,9 @@ impl Operation {
                     return Err(INVALID);
                 };
                 let mut encoder = params.lock().unwrap();
-                let input = unsafe { src.input(encoder.extent())? };
+                let input = unsafe { memory.input(*src, encoder.extent())? };
                 return encoder.encode(input, *frame, *rate, *prefix, *constant_qp, unsafe {
-                    &mut *dst.bytes()?
+                    &mut *memory.bytes(*dst)?
                 });
             }
             (
@@ -456,8 +444,9 @@ impl Operation {
                 let Parameters::Decode(sets) = (unsafe { scope.params.get() }) else {
                     return Err(INVALID);
                 };
-                let frame =
-                    decoder.decode(&sets.lock().unwrap(), *sps, *pps, unsafe { &*src.bytes()? })?;
+                let frame = decoder.decode(&sets.lock().unwrap(), *sps, *pps, unsafe {
+                    &*memory.bytes(*src)?
+                })?;
                 let width = frame.width as usize;
                 let chroma = frame.chroma_width() as usize;
                 let planar = Planar::I420 {
@@ -466,11 +455,11 @@ impl Operation {
                     planes: [&frame.y, &frame.u, &frame.v],
                     strides: [width, chroma, chroma],
                 };
-                unsafe { dst.write(planar, *rows)? };
+                unsafe { dst.write(memory, planar, *rows)? };
             }
             (Self::DecodeVp9 { src, dst, refresh }, Engine::Vp9(decoder)) => {
-                if let Some(frame) = decoder.decode(unsafe { &*src.bytes()? }, *refresh)? {
-                    unsafe { dst.write(frame, Rows::Frame)? };
+                if let Some(frame) = decoder.decode(unsafe { &*memory.bytes(*src)? }, *refresh)? {
+                    unsafe { dst.write(memory, frame, Rows::Frame)? };
                 }
             }
             _ => return Err(UNSUPPORTED),

@@ -3,7 +3,7 @@ name = "softvideo"
 version = "0.1.0"
 edition = "2024"
 license = "AGPL-3.0-only"
-description = "A software Vulkan Video driver for H.264 encode/decode and VP9 decode"
+description = "A Vulkan Video layer for Mesa lavapipe with H.264 encode/decode and VP9 decode"
 
 [lib]
 crate-type = ["cdylib", "rlib"]
