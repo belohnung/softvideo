@@ -1,0 +1,29 @@
+[package]
+name = "softvideo"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+description = "A software Vulkan Video driver for H.264 encode/decode and VP9 decode"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[profile.dev.package.openh264-sys2]
+opt-level = 2
+
+[profile.dev.package.rust_h264]
+opt-level = 2
+
+[dependencies]
+h264-reader = "0.10.0"
+libloading = "0.9.1"
+lye = "=0.1.0"
+openh264-sys2 = { version = "=0.9.10", default-features = false, features = ["libloading"] }
+rust_h264 = "0.6.1"
+sk-vpx-sys = "=0.15.0"
+
+[dev-dependencies]
+openh264 = "0.9.10"
+
+[features]
+openh264-source = ["openh264-sys2/source"]
