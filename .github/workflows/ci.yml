@@ -55,12 +55,18 @@ jobs:
           source packaging/build-env.sh
           cargo build --frozen --release
           cmp target/release/libsoftvideo.so ../libsoftvideo.so
+      - name: Build the VP9-only layer that plays a driver without H.264
+        working-directory: target/check/source
+        run: |
+          export CARGO_HOME="$XDG_RUNTIME_DIR/cargo"
+          source packaging/build-env.sh
+          cargo build --frozen --release --no-default-features --features vp9 --target-dir target/vp9-driver
       - name: Test the decode-only layer and per-user Cisco installation
         working-directory: target/check/source
         run: |
           export CARGO_HOME="$XDG_RUNTIME_DIR/cargo"
           source packaging/build-env.sh
-          export VK_LAYER_PATH="$PWD/../layer"
+          export VK_LAYER_PATH="$PWD/../layer:$PWD/src/tests/layer"
           python3 -B -m unittest discover -s packaging
           cargo test --frozen --release -- --include-ignored
           vulkaninfo --show-video-props > target/profiles.txt
@@ -80,7 +86,7 @@ jobs:
           dnf install -y libvpx openh264
           export CARGO_HOME="$XDG_RUNTIME_DIR/cargo"
           source packaging/build-env.sh
-          export VK_LAYER_PATH="$PWD/../layer"
+          export VK_LAYER_PATH="$PWD/../layer:$PWD/src/tests/layer"
           XDG_DATA_HOME="$XDG_RUNTIME_DIR/fresh" vulkaninfo --show-video-props > target/profiles.txt
           grep -Fx 'Video Profiles: count = 12' target/profiles.txt
           ../openh264.py enable system
@@ -97,12 +103,24 @@ jobs:
           printf x >> "$XDG_DATA_HOME"/softvideo/openh264/libopenh264-*.so
           vulkaninfo --show-video-props > target/profiles.txt
           grep -Fx 'Video Profiles: count = 9' target/profiles.txt
+      - name: Test beside a driver with codecs, and validate what the driver gets
+        working-directory: target/check/source
+        run: |
+          dnf install -y vulkan-validation-layers
+          export CARGO_HOME="$XDG_RUNTIME_DIR/cargo"
+          source packaging/build-env.sh
+          export VK_LAYER_PATH="$PWD/../layer:$PWD/src/tests/layer:/usr/share/vulkan/explicit_layer.d"
+          VK_INSTANCE_LAYERS=VK_LAYER_SOFTVIDEO_video:VK_LAYER_SOFTVIDEO_vp9_driver \
+            cargo test --frozen --release -- --include-ignored
+          VK_INSTANCE_LAYERS=VK_LAYER_SOFTVIDEO_video:VK_LAYER_KHRONOS_validation \
+            cargo test --frozen --release -- --include-ignored --nocapture > target/validation.txt
+          if grep -F 'VUID-' target/validation.txt; then exit 1; fi
       - name: Test the optional source-built encoder offline
         working-directory: target/check/source
         run: |
           export CARGO_HOME="$XDG_RUNTIME_DIR/cargo"
           source packaging/build-env.sh
-          export VK_LAYER_PATH="$PWD/layer"
+          export VK_LAYER_PATH="$PWD/layer:$PWD/src/tests/layer"
           cargo build --frozen --release --features openh264-source
           cargo test --frozen --release --features openh264-source -- --include-ignored
           vulkaninfo --show-video-props > target/profiles.txt

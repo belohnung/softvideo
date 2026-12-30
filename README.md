@@ -2,9 +2,9 @@
 
 WARNING: I DO NOT KNOW WHAT IM DOING
 
-Softvideo is an explicit Vulkan layer for Mesa lavapipe. It decodes H.264 and VP9 on the CPU and can encode H.264 with OpenH264. It runs on Linux without a GPU or a display server.
+Softvideo is an explicit Vulkan layer that adds the video codecs your driver lacks. It decodes H.264 and VP9 on the CPU and can encode H.264 with OpenH264. It runs on Linux, over Mesa lavapipe without a GPU or a display server, or [beside a graphics card's own codecs](#run-with-a-graphics-card).
 
-**Experimental.** Softvideo has not passed Vulkan conformance testing.
+**Experimental.** Softvideo has not passed Vulkan conformance testing. Nobody has tried it on a real graphics card yet.
 
 ## Run with lavapipe
 
@@ -27,7 +27,21 @@ Look for `llvmpipe` and `Video Profiles`. Expect 8 decode profiles with bundled 
 
 Replace `vulkaninfo --show-video-props` with your application. `VK_DRIVER_FILES` selects Mesa's lavapipe manifest. Adjust the filename for your distribution. `VK_LAYER_PATH` points to the directory containing the Softvideo layer manifest.
 
-The application must request Vulkan 1.3 or later. Softvideo adds video only when lavapipe is the sole device and exposes one queue family with at least two queues. Other configurations pass through unchanged.
+The application must request Vulkan 1.3 or later. Lavapipe before Mesa 26.1 passes through unchanged, as it reports the wrong place for the chroma plane.
+
+## Run with a graphics card
+
+Some drivers come without some codecs. Fedora's Mesa leaves out H.264, for example, but has VP9. Softvideo decides for each device and each codec: what the driver has stays with the driver, and Softvideo fills in the rest.
+
+```sh
+VK_LAYER_PATH="$PWD/layer" VK_INSTANCE_LAYERS=VK_LAYER_SOFTVIDEO_video vulkaninfo --show-video-props
+```
+
+A device passes through unchanged if its driver has all of these codecs, supports less than Vulkan 1.3, or can't sample and copy linear NV12 images.
+
+The driver's queue families, sessions and images stay as they are. Softvideo's codecs are on one more queue family after them. An application that takes the first family with any video support misses them; it has to look for the codec in `VkQueueFamilyVideoPropertiesKHR`. Name the profiles when you create video images, buffers and query pools. An image can't be for a codec of the driver and one of Softvideo's at once.
+
+The pictures of Softvideo's codecs are in memory that the CPU can write, so shaders on a card read them more slowly than the driver's own.
 
 ## Linux x86-64 download
 
@@ -133,18 +147,18 @@ Use even-sized, optimally tiled images and transfer the two planes separately. P
 
 P010 stores each 10-bit sample in the high bits of a 16-bit component. Start each stream with a keyframe. Decode output can share the decoded picture buffer (DPB) image or use a distinct image. The codecs track their own references, so arbitrary rebinding of reference pictures is unsupported.
 
-For compute access to NV12, create the image with `MUTABLE_FORMAT | EXTENDED_USAGE` and `STORAGE` usage. Bind plane 0 as `R8_UNORM` and plane 1 as `R8G8_UNORM` with storage view usage. The layer uses linear backing and Mesa's per-plane offsets and row pitches. The codecs and shaders share the same memory.
+For compute access to NV12, create the image with `MUTABLE_FORMAT | EXTENDED_USAGE` and `STORAGE` usage. Bind plane 0 as `R8_UNORM` and plane 1 as `R8G8_UNORM` with storage view usage. The layer uses linear backing and the driver's per-plane offsets and row pitches. The codecs and shaders share the same memory.
 
-Mesa handles graphics, compute, transfers and synchronization. Softvideo exposes two queue families with one queue each:
+The driver handles graphics, compute, transfers and synchronization. Softvideo adds one queue family with one queue after the driver's families. Over lavapipe:
 
 | Family | Operations |
 | --- | --- |
 | 0 | Graphics, compute and transfers |
 | 1 | Compute, transfers, H.264 and VP9 decode, optional H.264 encode |
 
-Select a queue by its flags and video codec operations. Use separate primary command buffers for uploads, video and compute. Within one command buffer the layer executes video and video queries before Mesa commands, so an upload or shader in that buffer cannot feed the codec. Secondary command buffers support native commands only.
+Select a queue by its flags and video codec operations. Use separate primary command buffers for uploads, video and compute. Within one command buffer the layer executes video and video queries before the driver's commands, so an upload or shader in that buffer cannot feed the codec. Secondary command buffers support native commands only.
 
-A codec worker synchronizes with the Mesa queue. Use timeline semaphores between submissions. One queue can wait for a future value while another makes progress. Wait for a fence or timeline semaphore before reusing resources. Each session allocates its own codec workspace and reports zero application-side session memory bindings.
+A worker thread runs the codecs and hands the rest to one of the driver's compute queues, preferably one without graphics. If the driver has no queue to spare there, the worker shares the application's. It waits on the CPU and submits only what can run at once, so a shared queue doesn't stall behind a codec. Use timeline semaphores between submissions. One queue can wait for a future value while another makes progress. Wait for a fence or timeline semaphore before reusing resources. Each session allocates its own codec workspace and reports zero application-side session memory bindings.
 
 ## Development
 
@@ -157,17 +171,21 @@ cargo test --locked
 python3 -B -m unittest discover -s packaging
 ```
 
-For the full suite, install `glslc` and the [lavapipe prerequisites](#run-with-lavapipe). The loader tests explicitly enable the layer and load the release library. Build it first. To test the source-built encoder, add `--features openh264-source` after `--release` in both commands.
+For the full suite, install `glslc` and the [lavapipe prerequisites](#run-with-lavapipe). The loader tests explicitly enable the layer and load the release library. Some of them need a driver that has VP9 but lacks H.264. A second build of the layer with only VP9 plays that driver. Build both first. To test the source-built encoder, add `--features openh264-source` after `--release` in both commands.
 
 ```sh
 cargo build --locked --release
-VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json VK_LAYER_PATH="$PWD/layer" \
-  cargo test --locked --release -- --include-ignored
+cargo build --locked --release --no-default-features --features vp9 --target-dir target/vp9-driver
+export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+export VK_LAYER_PATH="$PWD/layer:$PWD/src/tests/layer"
+cargo test --locked --release -- --include-ignored
 ```
+
+To run all of them beside that driver, set `VK_INSTANCE_LAYERS=VK_LAYER_SOFTVIDEO_video:VK_LAYER_SOFTVIDEO_vp9_driver`. With `VK_LAYER_SOFTVIDEO_video:VK_LAYER_KHRONOS_validation`, Khronos' validation layer checks what Softvideo asks of the driver. It reports fences that the application waits for while the worker submits them, which Mesa allows.
 
 The resize test submits a decode before the input is ready, releases it from the graphics queue, resizes the decoded NV12 image from 32×24 to 16×12 with a compute shader and checks both output planes.
 
-The loader tests cover queue selection, transfer commands, queries, synchronization, profile discovery, session headers, interlaced H.264 output and VP9 decoding and recovery. The encoder unit tests use the active backend or, for decode-only installations, the source-built codec from the test dependencies. The VP9 tests check every output sample and row padding in both planes. Without high-bit-depth libvpx, the P010 test checks that profile discovery rejects the request. The H.264 fixtures in `src/decode_h264/` are synthetic 64×64 sequences generated with FFmpeg and libx264. The generation settings and expected samples are in [the decoder tests](src/decode_h264/tests.rs).
+The loader tests cover queue selection, a driver with codecs of its own, a queue shared with the application, transfer commands, queries, synchronization, profile discovery, session headers, interlaced H.264 output and VP9 decoding and recovery. The encoder unit tests use the active backend or, for decode-only installations, the source-built codec from the test dependencies. The VP9 tests check every output sample and row padding in both planes. Without high-bit-depth libvpx, the P010 test checks that profile discovery rejects the request. The H.264 fixtures in `src/decode_h264/` are synthetic 64×64 sequences generated with FFmpeg and libx264. The generation settings and expected samples are in [the decoder tests](src/decode_h264/tests.rs).
 
 To build the download from a checkout on Fedora 45, install `rust-src`, `python3`, `tar`, `gzip` and `findutils` alongside the build tools, then run `bash packaging/bundle.sh`. The archive goes into `target/dist/`. Packaging uses Fedora's Rust and GCC notices. Review the license choices and any native subcomponents when updating dependencies.
 
