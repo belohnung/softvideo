@@ -120,6 +120,21 @@ fn sharing_one_damn_queue_with_the_app_never_deadlocks() -> lye::VkResult<()> {
             .wait_dst_stage_mask(&stages);
         dev.queue_submit(driver, &[show], done)?;
         dev.wait_for_fences(&[done], true, u64::MAX)?;
+        dev.reset_fences(&[done])?;
+
+        // The other way around: the app's own work waits there for what ours only gets afterwards
+        let mut points = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&[2]);
+        let show = vk::SubmitInfo::default()
+            .wait_semaphores(&starts)
+            .wait_dst_stage_mask(&stages)
+            .push(&mut points);
+        dev.queue_submit(driver, &[show], done)?;
+        let mut points = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&[2]);
+        let decode = vk::SubmitInfo::default()
+            .signal_semaphores(&starts)
+            .push(&mut points);
+        dev.queue_submit(ours, &[decode], vk::Fence::null())?;
+        dev.wait_for_fences(&[done], true, u64::MAX)?;
 
         dev.device_wait_idle()?;
         dev.destroy_fence(done, None);

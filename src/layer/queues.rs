@@ -1,6 +1,9 @@
 //! One queue family after the driver's own; a queue of the driver's runs what isn't video
 
-use super::{Backend, Software, device, instance, submit::Backing};
+use super::{
+    Backend, Software, device, instance,
+    submit::{Backing, BackingUse},
+};
 use crate::abi::{Allocator, array, fill};
 use lye::{TaggedStructure, vk};
 use std::ffi::c_void;
@@ -166,7 +169,7 @@ impl Plan {
             .requests
             .iter_mut()
             .find(|r| r.queue_family_index == family && r.flags.is_empty());
-        let index = match plain {
+        let (index, used_by) = match plain {
             Some(request) if taken < available => {
                 let mut priorities =
                     unsafe { array(request.p_queue_priorities, request.queue_count) }.to_vec();
@@ -174,9 +177,9 @@ impl Plan {
                 request.queue_count += 1;
                 request.p_queue_priorities = priorities.as_ptr();
                 plan._priorities.push(priorities);
-                request.queue_count - 1
+                (request.queue_count - 1, BackingUse::Ours)
             }
-            Some(_) => 0,
+            Some(_) => (0, BackingUse::SharedWithApp),
             None => {
                 let priorities = vec![priority];
                 let mut request = vk::DeviceQueueCreateInfo::default().queue_family_index(family);
@@ -184,10 +187,14 @@ impl Plan {
                 request.p_queue_priorities = priorities.as_ptr();
                 plan.requests.push(request);
                 plan._priorities.push(priorities);
-                0
+                (0, BackingUse::Ours)
             }
         };
-        plan.queue = QueuePlan::Requested(Backing { family, index });
+        plan.queue = QueuePlan::Requested(Backing {
+            family,
+            index,
+            used_by,
+        });
         plan
     }
 

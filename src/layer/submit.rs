@@ -1,5 +1,6 @@
 //! Queues with work for the CPU are threads that wait there and hand the driver only what can run at
-//! once, so a driver's queue shared with the app neither stalls nor deadlocks behind a codec
+//! once. If ours has to share a queue of the driver's with the app, the app's batches wait there too:
+//! one that waits for a codec would otherwise keep the codec's own work from ever running.
 
 use super::{Device, device, key, memory::Memory};
 use crate::{
@@ -19,6 +20,13 @@ use std::{
 pub(super) struct Backing {
     pub family: u32,
     pub index: u32,
+    pub used_by: BackingUse,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum BackingUse {
+    Ours,
+    SharedWithApp,
 }
 
 pub(super) struct Queues {
@@ -34,6 +42,7 @@ struct Ours {
     /// What the app holds; tells our queue from the driver's when both are the same underneath
     handle: Box<Dispatchable>,
     native: Arc<NativeQueue>,
+    used_by: BackingUse,
 }
 
 #[repr(C)]
@@ -138,6 +147,11 @@ impl Progress {
     fn wait_until(&self, done: impl Fn(&ProgressState) -> bool) {
         let state = self.state.lock().unwrap();
         drop(self.changed.wait_while(state, |s| !done(s)).unwrap());
+    }
+
+    fn is_idle(&self, lane: LaneId) -> bool {
+        let state = self.state.lock().unwrap();
+        state.lanes[lane].reached(state.lanes[lane].accepted)
     }
 
     /// Until everything `lane` has accepted so far is with the driver
@@ -339,7 +353,12 @@ impl Queues {
             timelines: Mutex::default(),
             memory,
         };
-        if let Some(Backing { family, index }) = backing {
+        if let Some(Backing {
+            family,
+            index,
+            used_by,
+        }) = backing
+        {
             let dispatch = key(next.handle());
             let handle = unsafe { next.get_device_queue(family, index) };
             // Layers below look a queue up by this word, which the loader only sets for the app
@@ -355,6 +374,7 @@ impl Queues {
                     dispatch: dispatch.into(),
                 }),
                 native,
+                used_by,
             };
             queues
                 .lanes
@@ -401,6 +421,25 @@ impl Queues {
         let lane = Arc::new(lane);
         self.lanes.lock().unwrap().insert(queue, lane.clone());
         Ok(lane)
+    }
+
+    /// Whether the driver can take the batch from the app's thread right away
+    unsafe fn passes(&self, next: &lye::Device, queue: vk::Queue, batch: &Batch) -> VkResult<bool> {
+        if self.is_ours(queue) || !batch.is_native() {
+            return Ok(false);
+        }
+        if self
+            .lane(queue)
+            .is_some_and(|l| !self.progress.is_idle(l.id))
+        {
+            return Ok(false);
+        }
+        let shared = self
+            .ours
+            .as_ref()
+            .is_some_and(|o| o.used_by == BackingUse::SharedWithApp);
+        // Any queue's, as the shared one can come to wait for them through a binary semaphore
+        Ok(!shared || unsafe { batch.waits.timelines_reached(next)? })
     }
 
     fn drain(&self, queue: vk::Queue) -> VkResult<()> {
@@ -541,16 +580,19 @@ impl Device {
     ) -> vk::Result {
         let queues = &self.queues;
         for (idx, batch) in batches.into_iter().enumerate() {
-            let result = match queues.lane(queue) {
-                Some(lane) => lane.run(&queues.progress, batch),
-                None if batch.is_native() => {
+            let result = match unsafe { queues.passes(&self.next, queue, &batch) } {
+                Ok(true) => {
                     queues.progress.settle(&batch.waits.binary());
-                    let shared = queues.native(queue);
-                    let _guard = shared.lock();
+                    let driver = queues.native(queue);
+                    let _guard = driver.lock();
                     native(idx, batch.fence).result()
                 }
-                None => unsafe { queues.add_lane(&self.next, queue) }
-                    .and_then(|lane| lane.run(&queues.progress, batch)),
+                Ok(false) => match queues.lane(queue) {
+                    Some(lane) => lane.run(&queues.progress, batch),
+                    None => unsafe { queues.add_lane(&self.next, queue) }
+                        .and_then(|lane| lane.run(&queues.progress, batch)),
+                },
+                Err(e) => Err(e),
             };
             if let Err(e) = result {
                 return e;

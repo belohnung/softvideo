@@ -158,7 +158,7 @@ The driver handles graphics, compute, transfers and synchronization. Softvideo a
 
 Select a queue by its flags and video codec operations. Use separate primary command buffers for uploads, video and compute. Within one command buffer the layer executes video and video queries before the driver's commands, so an upload or shader in that buffer cannot feed the codec. Secondary command buffers support native commands only.
 
-A worker thread runs the codecs and hands the rest to one of the driver's compute queues, preferably one without graphics. If the driver has no queue to spare there, the worker shares the application's. It waits on the CPU and submits only what can run at once, so a shared queue doesn't stall behind a codec. Use timeline semaphores between submissions. One queue can wait for a future value while another makes progress. Wait for a fence or timeline semaphore before reusing resources. Each session allocates its own codec workspace and reports zero application-side session memory bindings.
+A worker thread runs the codecs and hands the rest to one of the driver's compute queues, preferably one without graphics. If the driver has no queue to spare there, the worker shares the application's. It waits on the CPU and submits only what can run at once. On a shared queue, the application's own submissions wait there too, so that neither blocks the other. Use timeline semaphores between submissions. One queue can wait for a future value while another makes progress. Wait for a fence or timeline semaphore before reusing resources. Each session allocates its own codec workspace and reports zero application-side session memory bindings.
 
 ## Development
 
