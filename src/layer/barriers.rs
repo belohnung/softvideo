@@ -1,6 +1,6 @@
-//! Map the layer's video layouts and queue ownership to a single native family
+//! Map the layer's video layouts and queue ownership to the driver's
 
-use super::device;
+use super::{Device, commands::QueueOwner, device};
 use crate::abi::array;
 use lye::vk::{self, AccessFlags2 as Access, ImageLayout as Layout, PipelineStageFlags2 as Stage};
 
@@ -16,10 +16,39 @@ fn layout(value: Layout) -> Layout {
     }
 }
 
-fn family(index: u32) -> u32 {
-    match index {
-        super::queues::VIDEO => 0,
-        other => other,
+/// What a barrier has to say to the driver about our queue and our pictures
+struct Translation<'a> {
+    device: &'a Device,
+    /// A stage or a layout of video is ours in our commands, and everywhere if the driver has none
+    ours: bool,
+}
+
+impl<'a> Translation<'a> {
+    fn new(device: &'a Device, cmd: vk::CommandBuffer) -> Self {
+        Self {
+            device,
+            ours: device.commands.queue(cmd) == QueueOwner::Ours
+                || !device.software().driver_has_codecs(),
+        }
+    }
+
+    fn families(&self, src: &mut u32, dst: &mut u32) {
+        let software = self.device.software();
+        *src = software.native(*src);
+        *dst = software.native(*dst);
+    }
+
+    fn layouts(&self, image: vk::Image, old: &mut Layout, new: &mut Layout) {
+        if self.ours || self.device.memory.owns(image) {
+            *old = layout(*old);
+            *new = layout(*new);
+        }
+    }
+
+    fn scope(&self, stages: &mut Stage, access: &mut Access) {
+        if self.ours {
+            scope(stages, access);
+        }
     }
 }
 
@@ -43,6 +72,7 @@ pub(super) unsafe extern "system" fn barrier2(
     info: *const vk::DependencyInfo,
 ) {
     let d = device(cmd);
+    let t = Translation::new(&d, cmd);
     let i = unsafe { &*info };
     let mut memory = unsafe { array(i.p_memory_barriers, i.memory_barrier_count) }.to_vec();
     let mut buffers =
@@ -50,22 +80,19 @@ pub(super) unsafe extern "system" fn barrier2(
     let mut images =
         unsafe { array(i.p_image_memory_barriers, i.image_memory_barrier_count) }.to_vec();
     for b in &mut memory {
-        scope(&mut b.src_stage_mask, &mut b.src_access_mask);
-        scope(&mut b.dst_stage_mask, &mut b.dst_access_mask);
+        t.scope(&mut b.src_stage_mask, &mut b.src_access_mask);
+        t.scope(&mut b.dst_stage_mask, &mut b.dst_access_mask);
     }
     for b in &mut buffers {
-        scope(&mut b.src_stage_mask, &mut b.src_access_mask);
-        scope(&mut b.dst_stage_mask, &mut b.dst_access_mask);
-        b.src_queue_family_index = family(b.src_queue_family_index);
-        b.dst_queue_family_index = family(b.dst_queue_family_index);
+        t.scope(&mut b.src_stage_mask, &mut b.src_access_mask);
+        t.scope(&mut b.dst_stage_mask, &mut b.dst_access_mask);
+        t.families(&mut b.src_queue_family_index, &mut b.dst_queue_family_index);
     }
     for b in &mut images {
-        scope(&mut b.src_stage_mask, &mut b.src_access_mask);
-        scope(&mut b.dst_stage_mask, &mut b.dst_access_mask);
-        b.src_queue_family_index = family(b.src_queue_family_index);
-        b.dst_queue_family_index = family(b.dst_queue_family_index);
-        b.old_layout = layout(b.old_layout);
-        b.new_layout = layout(b.new_layout);
+        t.scope(&mut b.src_stage_mask, &mut b.src_access_mask);
+        t.scope(&mut b.dst_stage_mask, &mut b.dst_access_mask);
+        t.families(&mut b.src_queue_family_index, &mut b.dst_queue_family_index);
+        t.layouts(b.image, &mut b.old_layout, &mut b.new_layout);
     }
     let native = i
         .memory_barriers(&memory)
@@ -87,17 +114,15 @@ pub(super) unsafe extern "system" fn barrier(
     images: *const vk::ImageMemoryBarrier,
 ) {
     let d = device(cmd);
+    let t = Translation::new(&d, cmd);
     let mut buffers = unsafe { array(buffers, nb) }.to_vec();
     let mut images = unsafe { array(images, ni) }.to_vec();
     for b in &mut buffers {
-        b.src_queue_family_index = family(b.src_queue_family_index);
-        b.dst_queue_family_index = family(b.dst_queue_family_index);
+        t.families(&mut b.src_queue_family_index, &mut b.dst_queue_family_index);
     }
     for b in &mut images {
-        b.src_queue_family_index = family(b.src_queue_family_index);
-        b.dst_queue_family_index = family(b.dst_queue_family_index);
-        b.old_layout = layout(b.old_layout);
-        b.new_layout = layout(b.new_layout);
+        t.families(&mut b.src_queue_family_index, &mut b.dst_queue_family_index);
+        t.layouts(b.image, &mut b.old_layout, &mut b.new_layout);
     }
     unsafe {
         d.next

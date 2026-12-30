@@ -3,7 +3,7 @@ name = "softvideo"
 version = "0.1.0"
 edition = "2024"
 license = "AGPL-3.0-only"
-description = "A Vulkan Video layer for Mesa lavapipe with H.264 encode/decode and VP9 decode"
+description = "A Vulkan layer that adds the video codecs a driver lacks: H.264 encode/decode and VP9 decode"
 
 [lib]
 crate-type = ["cdylib", "rlib"]
@@ -26,4 +26,7 @@ sk-vpx-sys = "=0.15.0"
 openh264 = "0.9.10"
 
 [features]
+default = ["h264", "vp9"]
+h264 = []
+vp9 = []
 openh264-source = ["openh264-sys2/source"]

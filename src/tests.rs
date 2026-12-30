@@ -1,6 +1,10 @@
 //! Exercise the release layer through the Vulkan loader on Mesa lavapipe
 
 use lye::{Entry, TaggedStructure, khr, vk};
+use std::ffi::CStr;
+use vk::VideoCodecOperationFlagsKHR as Ops;
+
+const LAYER: &CStr = c"VK_LAYER_SOFTVIDEO_video";
 
 struct Client {
     entry: Entry,
@@ -14,10 +18,22 @@ impl Client {
         Self::with_api(vk::API_VERSION_1_3)
     }
 
+    /// Over a driver that decodes VP9 itself, played by this layer built with nothing else
+    fn over_vp9_driver() -> Self {
+        Self::with_layers(
+            vk::API_VERSION_1_3,
+            &[LAYER, c"VK_LAYER_SOFTVIDEO_vp9_driver"],
+        )
+    }
+
     fn with_api(api: u32) -> Self {
+        Self::with_layers(api, &[LAYER])
+    }
+
+    fn with_layers(api: u32, layers: &[&CStr]) -> Self {
         let entry = unsafe { Entry::load() }.unwrap();
         let app = vk::ApplicationInfo::default().api_version(api);
-        let names = [c"VK_LAYER_SOFTVIDEO_video".as_ptr()];
+        let names: Vec<_> = layers.iter().map(|l| l.as_ptr()).collect();
         let info = vk::InstanceCreateInfo::default()
             .application_info(&app)
             .enabled_layer_names(&names);
@@ -38,6 +54,32 @@ impl Client {
             physical,
             video,
         }
+    }
+
+    fn families(&self) -> Vec<(vk::QueueFamilyProperties, Ops)> {
+        let len = unsafe {
+            self.instance
+                .get_physical_device_queue_family_properties2_len(self.physical)
+        };
+        let mut video = vec![vk::QueueFamilyVideoPropertiesKHR::default(); len];
+        let mut families: Vec<_> = video
+            .iter_mut()
+            .map(|v| vk::QueueFamilyProperties2::default().push(v))
+            .collect();
+        unsafe {
+            self.instance
+                .get_physical_device_queue_family_properties2(self.physical, &mut families)
+        };
+        let families: Vec<_> = families.iter().map(|f| f.queue_family_properties).collect();
+        let codecs = video.iter().map(|v| v.video_codec_operations);
+        families.into_iter().zip(codecs).collect()
+    }
+
+    /// Codecs of one device can be spread over several families
+    fn family(&self, codec: Ops) -> Option<u32> {
+        let families = self.families();
+        let index = families.iter().position(|(_, ops)| ops.contains(codec))?;
+        Some(index as u32)
     }
 
     fn memory_type(&self, bits: u32) -> u32 {
@@ -222,6 +264,7 @@ fn loader_finds_the_damn_video_profiles() {
 }
 
 mod core;
+mod driver;
 mod encode;
 mod h264;
 mod queues;
@@ -268,24 +311,21 @@ impl<'a> Decode<'a> {
             let queues = c
                 .instance
                 .get_physical_device_queue_family_properties(c.physical);
+            let codec = Ops::from_raw(profile.video_codec_operation.as_raw());
+            let family = c.family(codec).unwrap();
             let mut required = vk::QueueFlags::VIDEO_DECODE_KHR | vk::QueueFlags::TRANSFER;
             if matches!(path, DecodePath::Compute) {
                 required |= vk::QueueFlags::COMPUTE;
             }
-            let family = queues
-                .iter()
-                .position(|q| q.queue_flags.contains(required))
-                .unwrap() as u32;
-            let queue = vk::DeviceQueueCreateInfo::default().queue_priorities(&[1.]);
-            let mut queue_info = vec![queue.queue_family_index(family)];
-            if matches!(path, DecodePath::Compute) {
-                let graphics = queues
-                    .iter()
-                    .position(|q| q.queue_flags.contains(vk::QueueFlags::GRAPHICS))
-                    .unwrap() as u32;
-                assert_ne!(family, graphics);
-                queue_info.push(queue.queue_family_index(graphics));
-            }
+            assert!(queues[family as usize].queue_flags.contains(required));
+            // Every family's, so that ours has to share the driver's queue where it has no other
+            let queue_info: Vec<_> = (0..queues.len() as u32)
+                .map(|family| {
+                    vk::DeviceQueueCreateInfo::default()
+                        .queue_family_index(family)
+                        .queue_priorities(&[1.])
+                })
+                .collect();
             let names = [
                 khr::video_queue::NAME,
                 khr::video_decode_queue::NAME,
@@ -408,12 +448,11 @@ impl<'a> Decode<'a> {
                     .command_pool(pool)
                     .command_buffer_count(1),
             )?[0];
-            let query = dev.create_query_pool(
-                &vk::QueryPoolCreateInfo::default()
-                    .query_type(vk::QueryType::RESULT_STATUS_ONLY_KHR)
-                    .query_count(1),
-                None,
-            )?;
+            let mut query_info = vk::QueryPoolCreateInfo::default()
+                .query_type(vk::QueryType::RESULT_STATUS_ONLY_KHR)
+                .query_count(1);
+            query_info.p_next = std::ptr::from_ref(profile).cast();
+            let query = dev.create_query_pool(&query_info, None)?;
             let fence = dev.create_fence(&vk::FenceCreateInfo::default(), None)?;
             Ok(Self {
                 _client: c,

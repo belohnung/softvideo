@@ -2,6 +2,7 @@
 
 use lye::{Handle, TaggedStructure, vk};
 use std::{
+    any::Any,
     ffi::{CStr, c_void},
     slice,
 };
@@ -55,6 +56,72 @@ pub unsafe fn find<'a, T: TaggedStructure<'a>>(next: *const c_void) -> Option<&'
         p = header.p_next;
     }
     None
+}
+
+/// The app's chain without some structures. It's the app's to read, so what comes before them is copied.
+pub struct Chain {
+    pub head: *const c_void,
+    _copies: Vec<Box<dyn Any>>,
+}
+
+impl Chain {
+    /// SAFETY: a well-formed chain that outlives the result
+    pub unsafe fn without(next: *const c_void, unwanted: &[vk::StructureType]) -> Self {
+        let mut before = Vec::new();
+        let mut kept = 0;
+        let mut p = next.cast::<vk::BaseInStructure>();
+        let mut rest = next;
+        while let Some(header) = unsafe { p.as_ref() } {
+            if unwanted.contains(&header.s_type) {
+                kept = before.len();
+                rest = header.p_next.cast();
+            } else {
+                before.push(p);
+            }
+            p = header.p_next;
+        }
+        let mut chain = Self {
+            head: rest,
+            _copies: Vec::new(),
+        };
+        for p in before[..kept].iter().rev() {
+            let Some((head, copy)) = (unsafe { copy(*p, chain.head) }) else {
+                // A structure of unknown size; drivers ignore the ones they don't know either
+                chain.head = next;
+                return chain;
+            };
+            chain.head = head;
+            chain._copies.push(copy);
+        }
+        chain
+    }
+}
+
+/// What apps put before a video profile list when they create or ask for images and buffers
+unsafe fn copy(
+    p: *const vk::BaseInStructure,
+    next: *const c_void,
+) -> Option<(*const c_void, Box<dyn Any>)> {
+    macro_rules! known {
+        ($($ty:ident),* $(,)?) => {
+            match unsafe { (*p).s_type } {
+                $(vk::$ty::STRUCTURE_TYPE => {
+                    let mut copy = Box::new(unsafe { p.cast::<vk::$ty<'static>>().read() });
+                    copy.p_next = next;
+                    Some((std::ptr::from_ref(&*copy).cast(), copy))
+                })*
+                _ => None,
+            }
+        };
+    }
+    known!(
+        ExternalMemoryBufferCreateInfo,
+        ExternalMemoryImageCreateInfo,
+        ImageFormatListCreateInfo,
+        ImageStencilUsageCreateInfo,
+        BufferOpaqueCaptureAddressCreateInfo,
+        PhysicalDeviceExternalImageFormatInfo,
+    )
 }
 
 /// SAFETY: a writable output chain; preserve links and ignore unknown structures

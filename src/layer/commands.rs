@@ -16,12 +16,21 @@ use std::{
 
 #[derive(Default)]
 pub(super) struct Commands {
+    pools: Mutex<HashSet<vk::CommandPool>>,
     records: Mutex<HashMap<vk::CommandBuffer, Recording>>,
     queries: Mutex<HashSet<vk::QueryPool>>,
 }
 struct Recording {
     pool: vk::CommandPool,
+    queue: QueueOwner,
     host: Arc<Recorder>,
+}
+
+/// Whose queue a command buffer is for
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum QueueOwner {
+    Ours,
+    Driver,
 }
 
 impl Commands {
@@ -37,8 +46,17 @@ impl Commands {
         (!host.commands.is_empty()).then(|| Arc::clone(host))
     }
 
-    fn owns(&self, pool: vk::QueryPool) -> bool {
+    pub(super) fn owns(&self, pool: vk::QueryPool) -> bool {
         self.queries.lock().unwrap().contains(&pool)
+    }
+
+    pub(super) fn add_pool(&self, pool: vk::CommandPool) {
+        self.pools.lock().unwrap().insert(pool);
+    }
+
+    pub(super) fn queue(&self, cmd: vk::CommandBuffer) -> QueueOwner {
+        let records = self.records.lock().unwrap();
+        records.get(&cmd).map_or(QueueOwner::Driver, |r| r.queue)
     }
 }
 
@@ -51,12 +69,23 @@ pub(super) unsafe extern "system" fn allocate(
     let result = unsafe { (dev.next.fp_v1_0().allocate_command_buffers)(d, info, out) };
     if result == vk::Result::SUCCESS && dev.video_enabled() {
         let info = unsafe { &*info };
+        let ours = dev
+            .commands
+            .pools
+            .lock()
+            .unwrap()
+            .contains(&info.command_pool);
         let mut records = dev.commands.records.lock().unwrap();
         for &cmd in unsafe { array(out, info.command_buffer_count) } {
             records.insert(
                 cmd,
                 Recording {
                     pool: info.command_pool,
+                    queue: if ours {
+                        QueueOwner::Ours
+                    } else {
+                        QueueOwner::Driver
+                    },
                     host: Arc::default(),
                 },
             );
@@ -87,6 +116,7 @@ pub(super) unsafe extern "system" fn destroy_pool(
     a: Allocator,
 ) {
     let dev = device(d);
+    dev.commands.pools.lock().unwrap().remove(&pool);
     dev.commands
         .records
         .lock()
@@ -120,8 +150,12 @@ pub(super) unsafe extern "system" fn begin_video(
     cmd: vk::CommandBuffer,
     info: *const vk::VideoBeginCodingInfoKHR,
 ) {
+    let d = device(cmd);
+    if d.commands.queue(cmd) == QueueOwner::Driver {
+        return unsafe { (d.driver.video.cmd_begin_video_coding)(cmd, info) };
+    }
     let i = unsafe { &*info };
-    device(cmd).commands.record(
+    d.commands.record(
         cmd,
         Event::BeginCoding(Scope {
             session: i.video_session,
@@ -132,9 +166,13 @@ pub(super) unsafe extern "system" fn begin_video(
 
 pub(super) unsafe extern "system" fn end_video(
     cmd: vk::CommandBuffer,
-    _: *const vk::VideoEndCodingInfoKHR,
+    info: *const vk::VideoEndCodingInfoKHR,
 ) {
-    device(cmd).commands.record(cmd, Event::EndCoding);
+    let d = device(cmd);
+    if d.commands.queue(cmd) == QueueOwner::Driver {
+        return unsafe { (d.driver.video.cmd_end_video_coding)(cmd, info) };
+    }
+    d.commands.record(cmd, Event::EndCoding);
 }
 
 pub(super) unsafe extern "system" fn control(
@@ -142,6 +180,9 @@ pub(super) unsafe extern "system" fn control(
     info: *const vk::VideoCodingControlInfoKHR,
 ) {
     let d = device(cmd);
+    if d.commands.queue(cmd) == QueueOwner::Driver {
+        return unsafe { (d.driver.video.cmd_control_video_coding)(cmd, info) };
+    }
     unsafe {
         command::read_control(&*info, |event| {
             d.commands.record(cmd, event);
@@ -153,16 +194,24 @@ pub(super) unsafe extern "system" fn decode(
     cmd: vk::CommandBuffer,
     info: *const vk::VideoDecodeInfoKHR,
 ) {
+    let d = device(cmd);
+    if d.commands.queue(cmd) == QueueOwner::Driver {
+        return unsafe { (d.driver.decode.cmd_decode_video)(cmd, info) };
+    }
     let event = unsafe { Event::Video(Operation::decode(&*info), command::inline((*info).p_next)) };
-    device(cmd).commands.record(cmd, event);
+    d.commands.record(cmd, event);
 }
 
 pub(super) unsafe extern "system" fn encode(
     cmd: vk::CommandBuffer,
     info: *const vk::VideoEncodeInfoKHR,
 ) {
+    let d = device(cmd);
+    if d.commands.queue(cmd) == QueueOwner::Driver {
+        return unsafe { (d.driver.encode.cmd_encode_video)(cmd, info) };
+    }
     let event = unsafe { Event::Video(Operation::encode(&*info), command::inline((*info).p_next)) };
-    device(cmd).commands.record(cmd, event);
+    d.commands.record(cmd, event);
 }
 
 pub(super) unsafe extern "system" fn create_query(
@@ -172,12 +221,7 @@ pub(super) unsafe extern "system" fn create_query(
     out: *mut vk::QueryPool,
 ) -> vk::Result {
     let dev = device(d);
-    if !dev.video_enabled()
-        || !matches!(
-            unsafe { (*info).query_type },
-            vk::QueryType::RESULT_STATUS_ONLY_KHR | vk::QueryType::VIDEO_ENCODE_FEEDBACK_KHR
-        )
-    {
+    if !dev.video_enabled() || !unsafe { query::is_ours(&*info, dev.software()) } {
         return unsafe { (dev.next.fp_v1_0().create_query_pool)(d, info, a, out) };
     }
     let pool = match unsafe { query::create(&*info) } {
@@ -230,6 +274,9 @@ pub(super) unsafe extern "system" fn results(
     if dev.commands.owns(pool) {
         unsafe { query::write_results(Query { pool, index }, count, size, data, stride, flags) }
     } else {
+        if flags.contains(vk::QueryResultFlags::WAIT) {
+            dev.queues.rest();
+        }
         unsafe {
             (dev.next.fp_v1_0().get_query_pool_results)(
                 d, pool, index, count, size, data, stride, flags,

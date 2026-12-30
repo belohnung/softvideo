@@ -1,38 +1,50 @@
-//! Split lavapipe's two native queues; one graphics queue and one compute/video queue
+//! One queue family after the driver's own; a queue of the driver's runs what isn't video
 
-use super::{device, instance};
-use crate::{
-    abi::{Allocator, Object, array, fill},
-    encode,
-    session::Session,
-};
-use lye::{VkResult, vk};
+use super::{Backend, Software, device, instance, submit::Backing};
+use crate::abi::{Allocator, array, fill};
+use lye::{TaggedStructure, vk};
+use std::ffi::c_void;
 use vk::{QueueFlags as Q, VideoCodecOperationFlagsKHR as Ops};
 
-pub(super) const VIDEO: u32 = 1;
-
-fn operations(family: u32) -> Ops {
-    if family != VIDEO {
-        return Ops::NONE;
-    }
-    let mut ops = Ops::DECODE_H264 | Ops::DECODE_VP9;
-    if encode::available() {
-        ops |= Ops::ENCODE_H264;
-    }
-    ops
+/// The driver's families and all the codecs they have
+pub(super) unsafe fn driver(
+    next: &lye::Instance,
+    pd: vk::PhysicalDevice,
+) -> (Vec<vk::QueueFamilyProperties>, Ops) {
+    let count = unsafe { next.get_physical_device_queue_family_properties2_len(pd) };
+    let mut video = vec![vk::QueueFamilyVideoPropertiesKHR::default(); count];
+    let mut families: Vec<_> = video
+        .iter_mut()
+        .map(|v| vk::QueueFamilyProperties2::default().push(v))
+        .collect();
+    unsafe { next.get_physical_device_queue_family_properties2(pd, &mut families) };
+    let families = families.iter().map(|f| f.queue_family_properties).collect();
+    let codecs = video
+        .iter()
+        .fold(Ops::NONE, |ops, v| ops | v.video_codec_operations);
+    (families, codecs)
 }
 
-fn properties(native: vk::QueueFamilyProperties, family: u32) -> vk::QueueFamilyProperties {
-    let flags = if family == VIDEO {
-        let mut flags = Q::COMPUTE | Q::TRANSFER | Q::VIDEO_DECODE_KHR;
-        if encode::available() {
+impl Software {
+    /// The driver's family that stands for `index`
+    pub(super) fn native(&self, index: u32) -> u32 {
+        if index == self.family {
+            self.backing
+        } else {
+            index
+        }
+    }
+
+    fn properties(&self, backing: vk::QueueFamilyProperties) -> vk::QueueFamilyProperties {
+        let mut flags = Q::COMPUTE | Q::TRANSFER;
+        if self.codecs.intersects(Ops::DECODE_H264 | Ops::DECODE_VP9) {
+            flags |= Q::VIDEO_DECODE_KHR;
+        }
+        if self.codecs.intersects(Ops::ENCODE_H264) {
             flags |= Q::VIDEO_ENCODE_KHR;
         }
-        flags
-    } else {
-        native.queue_flags
-    };
-    native.queue_count(1).queue_flags(flags)
+        backing.queue_count(1).queue_flags(flags)
+    }
 }
 
 pub(super) unsafe extern "system" fn queues(
@@ -42,14 +54,19 @@ pub(super) unsafe extern "system" fn queues(
 ) {
     let i = instance(pd);
     let get = i.next.fp_v1_0().get_physical_device_queue_family_properties;
+    let Backend::Software(software) = i.backend(pd) else {
+        return unsafe { get(pd, count, out) };
+    };
     if out.is_null() {
-        return unsafe { count.write(2) };
+        return unsafe { count.write(software.family + 1) };
     }
-    let n = unsafe { (*count).min(2) };
-    let mut native = vk::QueueFamilyProperties::default();
-    unsafe { get(pd, &mut 1, &mut native) };
-    for family in 0..n {
-        unsafe { out.add(family as usize).write(properties(native, family)) };
+    let families = unsafe { i.next.get_physical_device_queue_family_properties(pd) };
+    let ours = software.properties(families[software.backing as usize]);
+    let families = families.into_iter().chain([ours]);
+    let mut n = 0;
+    for family in families.take(unsafe { *count } as usize) {
+        unsafe { out.add(n as usize).write(family) };
+        n += 1;
     }
     unsafe { count.write(n) };
 }
@@ -64,54 +81,142 @@ pub(super) unsafe extern "system" fn queues2(
         .next
         .fp_v1_1()
         .get_physical_device_queue_family_properties2;
+    let Backend::Software(software) = i.backend(pd) else {
+        return unsafe { get(pd, count, out) };
+    };
     if out.is_null() {
-        return unsafe { count.write(2) };
+        return unsafe { count.write(software.family + 1) };
     }
-    let n = unsafe { (*count).min(2) };
-    for family in 0..n {
+    let n = unsafe { *count }.min(software.family + 1);
+    unsafe { get(pd, &mut n.min(software.family), out) };
+    if n == software.family + 1 {
+        let backing = unsafe { i.next.get_physical_device_queue_family_properties(pd) }
+            [software.backing as usize];
         unsafe {
-            let dst = &mut *out.add(family as usize);
-            get(pd, &mut 1, dst);
-            dst.queue_family_properties = properties(dst.queue_family_properties, family);
+            let ours = &mut *out.add(software.family as usize);
+            ours.queue_family_properties = software.properties(backing);
             fill(
-                dst.p_next,
+                ours.p_next,
                 vk::QueueFamilyVideoPropertiesKHR::default()
-                    .video_codec_operations(operations(family)),
+                    .video_codec_operations(software.codecs),
             );
             fill(
-                dst.p_next,
+                ours.p_next,
                 vk::QueueFamilyQueryResultStatusPropertiesKHR::default()
-                    .query_result_status_support(family == VIDEO),
+                    .query_result_status_support(true),
             );
         }
     }
     unsafe { count.write(n) };
 }
 
-pub(super) unsafe fn priorities(info: &vk::DeviceCreateInfo) -> VkResult<Vec<f32>> {
-    let mut priorities = Vec::new();
-    for q in unsafe { array(info.p_queue_create_infos, info.queue_create_info_count) } {
-        if q.queue_count != 1
-            || q.queue_family_index > VIDEO
-            || !q.flags.is_empty()
-            || !q.p_next.is_null()
-        {
-            return Err(vk::Result::ERROR_INITIALIZATION_FAILED);
+/// The queues to ask the driver for in place of the app's
+#[derive(Default)]
+pub(super) struct Plan {
+    requests: Vec<vk::DeviceQueueCreateInfo<'static>>,
+    // The requests point into these
+    _priorities: Vec<Vec<f32>>,
+    queue: QueuePlan,
+}
+
+#[derive(Default)]
+enum QueuePlan {
+    #[default]
+    NotRequested,
+    Requested(Backing),
+}
+
+impl Plan {
+    /// Takes a spare queue of the backing family, or shares the app's first one where there's none
+    ///
+    /// SAFETY: valid create info; its chains outlive the plan's use
+    pub(super) unsafe fn new(
+        info: &vk::DeviceCreateInfo,
+        software: &Software,
+        families: &[vk::QueueFamilyProperties],
+    ) -> Self {
+        let mut plan = Self::default();
+        let mut ours = None;
+        for request in unsafe { array(info.p_queue_create_infos, info.queue_create_info_count) } {
+            if request.queue_family_index == software.family {
+                ours = Some(unsafe { *request.p_queue_priorities });
+            } else {
+                // The layer below reads the chain during the same call
+                plan.requests.push(unsafe {
+                    std::mem::transmute::<
+                        vk::DeviceQueueCreateInfo<'_>,
+                        vk::DeviceQueueCreateInfo<'static>,
+                    >(*request)
+                });
+            }
         }
-        priorities.resize(priorities.len().max(q.queue_family_index as usize + 1), 0.0);
-        priorities[q.queue_family_index as usize] = unsafe { *q.p_queue_priorities };
+        let Some(priority) = ours else {
+            return plan;
+        };
+        let family = software.backing;
+        let available = families[family as usize].queue_count;
+        let taken: u32 = plan
+            .requests
+            .iter()
+            .filter(|r| r.queue_family_index == family)
+            .map(|r| r.queue_count)
+            .sum();
+        // Protected queues are counted apart and can't run ordinary work
+        let plain = plan
+            .requests
+            .iter_mut()
+            .find(|r| r.queue_family_index == family && r.flags.is_empty());
+        let index = match plain {
+            Some(request) if taken < available => {
+                let mut priorities =
+                    unsafe { array(request.p_queue_priorities, request.queue_count) }.to_vec();
+                priorities.push(priority);
+                request.queue_count += 1;
+                request.p_queue_priorities = priorities.as_ptr();
+                plan._priorities.push(priorities);
+                request.queue_count - 1
+            }
+            Some(_) => 0,
+            None => {
+                let priorities = vec![priority];
+                let mut request = vk::DeviceQueueCreateInfo::default().queue_family_index(family);
+                request.queue_count = 1;
+                request.p_queue_priorities = priorities.as_ptr();
+                plan.requests.push(request);
+                plan._priorities.push(priorities);
+                0
+            }
+        };
+        plan.queue = QueuePlan::Requested(Backing { family, index });
+        plan
     }
-    Ok(priorities)
+
+    pub(super) fn requests(&self) -> &[vk::DeviceQueueCreateInfo<'static>] {
+        &self.requests
+    }
+
+    pub(super) fn queue(&self) -> Option<Backing> {
+        match self.queue {
+            QueuePlan::NotRequested => None,
+            QueuePlan::Requested(backing) => Some(backing),
+        }
+    }
 }
 
 pub(super) unsafe extern "system" fn queue(
     d: vk::Device,
     family: u32,
-    _: u32,
+    index: u32,
     out: *mut vk::Queue,
 ) {
     let dev = device(d);
-    unsafe { (dev.next.fp_v1_0().get_device_queue)(d, 0, family, out) };
+    unsafe {
+        if family == dev.software().family {
+            out.write(dev.queues.video());
+        } else {
+            (dev.next.fp_v1_0().get_device_queue)(d, family, index, out);
+        }
+    }
 }
 
 pub(super) unsafe extern "system" fn queue2(
@@ -120,10 +225,13 @@ pub(super) unsafe extern "system" fn queue2(
     out: *mut vk::Queue,
 ) {
     let dev = device(d);
-    let mut request = unsafe { *info };
-    request.queue_index = request.queue_family_index;
-    request.queue_family_index = 0;
-    unsafe { (dev.next.fp_v1_1().get_device_queue2)(d, &request, out) };
+    unsafe {
+        if (*info).queue_family_index == dev.software().family {
+            out.write(dev.queues.video());
+        } else {
+            (dev.next.fp_v1_1().get_device_queue2)(d, info, out);
+        }
+    }
 }
 
 pub(super) unsafe extern "system" fn create_pool(
@@ -133,22 +241,61 @@ pub(super) unsafe extern "system" fn create_pool(
     out: *mut vk::CommandPool,
 ) -> vk::Result {
     let dev = device(d);
+    let software = dev.software();
     let mut request = unsafe { *info };
-    request.queue_family_index = 0;
-    unsafe { (dev.next.fp_v1_0().create_command_pool)(d, &request, alloc, out) }
+    let family = request.queue_family_index;
+    request.queue_family_index = software.native(family);
+    let result = unsafe { (dev.next.fp_v1_0().create_command_pool)(d, &request, alloc, out) };
+    if result == vk::Result::SUCCESS && family == software.family {
+        dev.commands.add_pool(unsafe { *out });
+    }
+    result
 }
 
-pub(super) unsafe extern "system" fn session(
-    _: vk::Device,
-    info: *const vk::VideoSessionCreateInfoKHR,
-    _: Allocator,
-    out: *mut vk::VideoSessionKHR,
-) -> vk::Result {
-    let info = unsafe { &*info };
-    let session = match unsafe { Session::new(info, operations(info.queue_family_index)) } {
-        Ok(session) => session,
-        Err(e) => return e,
+/// Our queue draws nothing, so it shows nothing either; the driver doesn't know its index
+macro_rules! presentation {
+    ($name:ident, $command:literal, $pfn:ident $(, $arg:ident: $ty:ty)*) => {
+        pub(super) unsafe extern "system" fn $name(
+            pd: vk::PhysicalDevice,
+            family: u32,
+            $($arg: $ty),*
+        ) -> vk::Bool32 {
+            let i = instance(pd);
+            if matches!(i.backend(pd), Backend::Software(s) if s.family == family) {
+                return vk::FALSE;
+            }
+            unsafe {
+                let next = (i.proc)(i.next.handle(), $command.as_ptr());
+                std::mem::transmute::<vk::PFN_vkVoidFunction, vk::$pfn>(next)(pd, family $(, $arg)*)
+            }
+        }
     };
-    unsafe { out.write(vk::VideoSessionKHR::allocate(session)) };
-    vk::Result::SUCCESS
+}
+presentation!(wayland_support, c"vkGetPhysicalDeviceWaylandPresentationSupportKHR",
+    PFN_vkGetPhysicalDeviceWaylandPresentationSupportKHR, display: *mut c_void);
+presentation!(xcb_support, c"vkGetPhysicalDeviceXcbPresentationSupportKHR",
+    PFN_vkGetPhysicalDeviceXcbPresentationSupportKHR, connection: *mut c_void, visual: u32);
+presentation!(xlib_support, c"vkGetPhysicalDeviceXlibPresentationSupportKHR",
+    PFN_vkGetPhysicalDeviceXlibPresentationSupportKHR, display: *mut c_void, visual: u64);
+
+pub(super) unsafe extern "system" fn surface_support(
+    pd: vk::PhysicalDevice,
+    family: u32,
+    surface: vk::SurfaceKHR,
+    out: *mut vk::Bool32,
+) -> vk::Result {
+    let i = instance(pd);
+    if matches!(i.backend(pd), Backend::Software(s) if s.family == family) {
+        unsafe { out.write(vk::FALSE) };
+        return vk::Result::SUCCESS;
+    }
+    unsafe {
+        let next = (i.proc)(
+            i.next.handle(),
+            c"vkGetPhysicalDeviceSurfaceSupportKHR".as_ptr(),
+        );
+        std::mem::transmute::<vk::PFN_vkVoidFunction, vk::PFN_vkGetPhysicalDeviceSurfaceSupportKHR>(
+            next,
+        )(pd, family, surface, out)
+    }
 }

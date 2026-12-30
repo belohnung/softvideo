@@ -15,6 +15,23 @@ pub fn image_flags() -> vk::ImageCreateFlags {
 pub fn supports_flags(flags: vk::ImageCreateFlags) -> bool {
     (image_flags() | vk::ImageCreateFlags::VIDEO_PROFILE_INDEPENDENT_KHR).contains(flags)
 }
+
+/// Every codec that's built in and has a library here
+pub fn operations() -> vk::VideoCodecOperationFlagsKHR {
+    use vk::VideoCodecOperationFlagsKHR as Op;
+    let mut ops = Op::NONE;
+    if cfg!(feature = "h264") {
+        ops |= Op::DECODE_H264;
+        if crate::encode::available() {
+            ops |= Op::ENCODE_H264;
+        }
+    }
+    if cfg!(feature = "vp9") {
+        ops |= Op::DECODE_VP9;
+    }
+    ops
+}
+
 pub const UNSUPPORTED: vk::Result = vk::Result::ERROR_VIDEO_PROFILE_CODEC_NOT_SUPPORTED_KHR;
 const BAD_FORMAT: vk::Result = vk::Result::ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR;
 
@@ -219,12 +236,11 @@ fn square(side: u32) -> vk::Extent2D {
     }
 }
 
-pub unsafe extern "system" fn capabilities(
-    _: vk::PhysicalDevice,
-    info: *const vk::VideoProfileInfoKHR,
+pub unsafe fn capabilities(
+    info: &vk::VideoProfileInfoKHR,
     out: *mut vk::VideoCapabilitiesKHR,
 ) -> vk::Result {
-    let profile = match unsafe { Profile::read(&*info) } {
+    let profile = match unsafe { Profile::read(info) } {
         Ok(p) => p,
         Err(e) => return e,
     };
@@ -300,18 +316,12 @@ pub unsafe extern "system" fn capabilities(
     vk::Result::SUCCESS
 }
 
-pub unsafe extern "system" fn quality(
-    _: vk::PhysicalDevice,
-    info: *const vk::PhysicalDeviceVideoEncodeQualityLevelInfoKHR,
+pub unsafe fn quality(
+    profile: Profile,
+    info: &vk::PhysicalDeviceVideoEncodeQualityLevelInfoKHR,
     out: *mut vk::VideoEncodeQualityLevelPropertiesKHR,
 ) -> vk::Result {
-    let info = unsafe { &*info };
-    if info.quality_level != 0
-        || !matches!(
-            unsafe { Profile::read(&*info.p_video_profile) },
-            Ok(Profile::H264Encode(_))
-        )
-    {
+    if info.quality_level != 0 || !matches!(profile, Profile::H264Encode(_)) {
         return UNSUPPORTED;
     }
     unsafe {
@@ -332,44 +342,6 @@ pub unsafe extern "system" fn quality(
                 .preferred_temporal_layer_count(1)
                 .preferred_max_l0_reference_count(1),
         );
-    }
-    vk::Result::SUCCESS
-}
-
-pub unsafe extern "system" fn formats(
-    _: vk::PhysicalDevice,
-    info: *const vk::PhysicalDeviceVideoFormatInfoKHR,
-    count: *mut u32,
-    out: *mut vk::VideoFormatPropertiesKHR,
-) -> vk::Result {
-    let info = unsafe { &*info };
-    let layout = match unsafe { Profile::picture_layout(info.p_next) } {
-        Ok(Some(layout)) => layout,
-        Ok(None) => Layout::Nv12,
-        Err(error) => return error,
-    };
-    let usage = layout.usage();
-    if !usage.contains(info.image_usage) {
-        return vk::Result::ERROR_IMAGE_USAGE_NOT_SUPPORTED_KHR;
-    }
-    unsafe {
-        if !out.is_null() {
-            if *count == 0 {
-                return vk::Result::INCOMPLETE;
-            }
-            out.write(
-                vk::VideoFormatPropertiesKHR {
-                    p_next: (*out).p_next,
-                    ..Default::default()
-                }
-                .format(layout.format())
-                .image_create_flags(image_flags())
-                .image_type(vk::ImageType::TYPE_2D)
-                .image_tiling(vk::ImageTiling::OPTIMAL)
-                .image_usage_flags(usage),
-            );
-        }
-        count.write(1);
     }
     vk::Result::SUCCESS
 }

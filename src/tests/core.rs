@@ -18,14 +18,17 @@ fn older_damn_instances_keep_the_native_lavapipe_queues() -> VkResult<()> {
             .instance
             .get_physical_device_queue_family_properties(c.physical);
         assert_eq!(queues.len(), 1);
-        assert!(queues[0].queue_count >= 2);
-        let queues = [vk::DeviceQueueCreateInfo::default().queue_priorities(&[1., 1.])];
+        let priorities = vec![1.; queues[0].queue_count as usize];
+        let queues = [vk::DeviceQueueCreateInfo::default().queue_priorities(&priorities)];
         let dev = c.instance.create_device(
             c.physical,
             &vk::DeviceCreateInfo::default().queue_create_infos(&queues),
             None,
         )?;
-        assert_ne!(dev.get_device_queue(0, 0), dev.get_device_queue(0, 1));
+        let handles: std::collections::HashSet<_> = (0..priorities.len() as u32)
+            .map(|index| dev.get_device_queue(0, index))
+            .collect();
+        assert_eq!(handles.len(), priorities.len());
         dev.destroy_device(None);
     }
     Ok(())

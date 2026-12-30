@@ -6,6 +6,6 @@
     "library_path": "../target/release/libsoftvideo.so",
     "api_version": "1.4.0",
     "implementation_version": "1",
-    "description": "Softvideo Vulkan Video for Mesa lavapipe"
+    "description": "Softvideo: the video codecs that the driver lacks"
   }
 }

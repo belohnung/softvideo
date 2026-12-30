@@ -1,9 +1,13 @@
-//! Native handles stay with Mesa; retain just the ranges needed by the codecs
+//! Native handles stay with the driver; retain just the ranges needed by the codecs
 
-use crate::abi::{Allocator, array, find};
+use super::{
+    Software,
+    images::{PROFILES, Request, ResourceOwner, Translated},
+};
+use crate::abi::{Allocator, Chain, array, find};
 use crate::memory::{Bitstream, Nv12, Picture, Planar, Planes, Rows};
 use crate::profile::Layout;
-use lye::{VkResult, vk};
+use lye::{TaggedStructure, VkResult, vk};
 use std::{
     collections::HashMap,
     ffi::c_void,
@@ -14,10 +18,57 @@ use std::{
 const BOUNDS: vk::Result = vk::Result::ERROR_VALIDATION_FAILED_EXT;
 const MAP_FAILED: vk::Result = vk::Result::ERROR_MEMORY_MAP_FAILED;
 
+/// The device's memory types the CPU can use without flushes, as bits
+#[derive(Clone, Copy)]
+pub(super) struct Types {
+    coherent: u32,
+    /// Those of them that are also fast to read
+    cached: u32,
+}
+
+/// What the CPU does with a resource
+#[derive(Clone, Copy)]
+enum CpuAccess {
+    /// Nothing but writes or short reads, or only the driver uses it
+    Coherent,
+    /// Reads whole pictures
+    Read,
+}
+
+impl Types {
+    pub(super) unsafe fn read(next: &lye::Instance, pd: vk::PhysicalDevice) -> Self {
+        use vk::MemoryPropertyFlags as F;
+        let memory = unsafe { next.get_physical_device_memory_properties(pd) };
+        let with = |flags| {
+            (0..memory.memory_type_count)
+                .filter(|&i| {
+                    memory.memory_types[i as usize]
+                        .property_flags
+                        .contains(flags)
+                })
+                .fold(0, |bits, i| bits | 1 << i)
+        };
+        let coherent = F::HOST_VISIBLE | F::HOST_COHERENT;
+        Self {
+            coherent: with(coherent),
+            cached: with(coherent | F::HOST_CACHED),
+        }
+    }
+
+    /// Leaves the app only memory that the codecs can reach
+    fn narrow(&self, requirements: &mut vk::MemoryRequirements, access: CpuAccess) {
+        let bits = &mut requirements.memory_type_bits;
+        *bits &= match access {
+            CpuAccess::Read if *bits & self.cached != 0 => self.cached,
+            _ => self.coherent,
+        };
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Memory {
     allocations: Mutex<HashMap<vk::DeviceMemory, Arc<Allocation>>>,
-    buffers: Mutex<HashMap<vk::Buffer, Storage>>,
+    buffers: Mutex<HashMap<vk::Buffer, Buffer>>,
     images: Mutex<HashMap<vk::Image, Image>>,
     views: Mutex<HashMap<vk::ImageView, View>>,
 }
@@ -33,6 +84,8 @@ struct Allocation {
 enum Mapping {
     Unmapped,
     Persistent(usize),
+    /// Where the app asked for it, until it unmaps it; out of the codecs' reach
+    Placed,
 }
 
 impl Allocation {
@@ -48,6 +101,7 @@ impl Allocation {
         let mut mapping = self.mapping.lock().unwrap();
         let base = match *mapping {
             Mapping::Persistent(base) => base,
+            Mapping::Placed => return Err(MAP_FAILED),
             Mapping::Unmapped => {
                 let mut data = ptr::null_mut();
                 let result = unsafe {
@@ -108,7 +162,20 @@ impl Storage {
     }
 }
 
+struct Buffer {
+    storage: Storage,
+    kind: BufferKind,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BufferKind {
+    /// Read or written by our codecs
+    Bitstream,
+    Other,
+}
+
 struct Image {
+    access: CpuAccess,
     storage: Storage,
     layout: Layout,
     extent: vk::Extent3D,
@@ -157,6 +224,7 @@ impl Memory {
                 .unwrap()
                 .get(&stream.buffer)
                 .ok_or(BOUNDS)?
+                .storage
                 .region(stream.offset, stream.size)
         }
     }
@@ -170,6 +238,11 @@ impl Memory {
     pub(crate) unsafe fn write(&self, picture: Picture, frame: Planar, rows: Rows) -> VkResult<()> {
         unsafe { self.resolve(picture)?.write(picture, frame, rows) }
     }
+
+    /// Whether `image` is a picture of our codecs
+    pub(super) fn owns(&self, image: vk::Image) -> bool {
+        self.images.lock().unwrap().contains_key(&image)
+    }
 }
 
 pub(super) unsafe extern "system" fn allocate(
@@ -181,7 +254,9 @@ pub(super) unsafe extern "system" fn allocate(
     let d = super::device(device);
     let fp = d.next.fp_v1_0();
     let result = unsafe { (fp.allocate_memory)(device, info, a, out) };
-    if result == vk::Result::SUCCESS {
+    // Only the driver knows how to map the others
+    let coherent = d.software().memory.coherent & (1 << unsafe { (*info).memory_type_index }) != 0;
+    if result == vk::Result::SUCCESS && coherent {
         let memory = unsafe { *out };
         d.memory.allocations.lock().unwrap().insert(
             memory,
@@ -217,12 +292,9 @@ pub(super) unsafe extern "system" fn map(
     out: *mut *mut c_void,
 ) -> vk::Result {
     let d = super::device(device);
-    if flags != vk::MemoryMapFlags::default() {
-        return MAP_FAILED;
-    }
     let allocation = d.memory.allocations.lock().unwrap().get(&memory).cloned();
-    let Some(allocation) = allocation else {
-        return MAP_FAILED;
+    let Some(allocation) = allocation.filter(|_| flags.is_empty()) else {
+        return unsafe { (d.next.fp_v1_0().map_memory)(device, memory, offset, size, flags, out) };
     };
     match unsafe { allocation.address(offset, size) } {
         Ok(data) => {
@@ -233,7 +305,27 @@ pub(super) unsafe extern "system" fn map(
     }
 }
 
-pub(super) unsafe extern "system" fn unmap(_: vk::Device, _: vk::DeviceMemory) {}
+impl Memory {
+    /// Whether the driver has to unmap `memory`; a mapping shared with the codecs stays
+    fn unmap(&self, memory: vk::DeviceMemory) -> bool {
+        let Some(allocation) = self.allocations.lock().unwrap().get(&memory).cloned() else {
+            return true;
+        };
+        let mut mapping = allocation.mapping.lock().unwrap();
+        let placed = matches!(*mapping, Mapping::Placed);
+        if placed {
+            *mapping = Mapping::Unmapped;
+        }
+        placed
+    }
+}
+
+pub(super) unsafe extern "system" fn unmap(device: vk::Device, memory: vk::DeviceMemory) {
+    let d = super::device(device);
+    if d.memory.unmap(memory) {
+        unsafe { (d.next.fp_v1_0().unmap_memory)(device, memory) };
+    }
+}
 
 pub(super) unsafe extern "system" fn map2(
     device: vk::Device,
@@ -241,37 +333,243 @@ pub(super) unsafe extern "system" fn map2(
     out: *mut *mut c_void,
 ) -> vk::Result {
     let i = unsafe { &*info };
-    unsafe { map(device, i.memory, i.offset, i.size, i.flags, out) }
+    if i.flags.is_empty() {
+        return unsafe { map(device, i.memory, i.offset, i.size, i.flags, out) };
+    }
+    let d = super::device(device);
+    let allocation = d.memory.allocations.lock().unwrap().get(&i.memory).cloned();
+    let mut mapping = allocation.as_ref().map(|a| a.mapping.lock().unwrap());
+    if matches!(mapping.as_deref(), Some(Mapping::Persistent(_))) {
+        return MAP_FAILED;
+    }
+    let result = unsafe { (d.next.fp_v1_4().map_memory2)(device, info, out) };
+    if result == vk::Result::SUCCESS
+        && let Some(mapping) = mapping.as_deref_mut()
+    {
+        *mapping = Mapping::Placed;
+    }
+    result
 }
 
 pub(super) unsafe extern "system" fn unmap2(
-    _: vk::Device,
-    _: *const vk::MemoryUnmapInfo,
+    device: vk::Device,
+    info: *const vk::MemoryUnmapInfo,
 ) -> vk::Result {
+    let d = super::device(device);
+    if d.memory.unmap(unsafe { (*info).memory }) {
+        return unsafe { (d.next.fp_v1_4().unmap_memory2)(device, info) };
+    }
     vk::Result::SUCCESS
 }
 
-fn native_image(i: &mut vk::ImageCreateInfo) -> VkResult<()> {
-    (i.tiling, i.usage, i.flags) =
-        super::images::translate(i.format, i.image_type, i.tiling, i.usage, i.flags)?;
-    i.sharing_mode = vk::SharingMode::EXCLUSIVE;
-    i.queue_family_index_count = 0;
-    i.p_queue_family_indices = ptr::null();
-    Ok(())
+/// Queue families a resource is shared between, as the driver counts them
+struct Sharing {
+    mode: vk::SharingMode,
+    families: Vec<u32>,
 }
-fn native_buffer(i: &mut vk::BufferCreateInfo) {
-    use vk::BufferUsageFlags as F;
-    i.sharing_mode = vk::SharingMode::EXCLUSIVE;
-    i.queue_family_index_count = 0;
-    i.p_queue_family_indices = ptr::null();
-    let video = F::VIDEO_DECODE_SRC_KHR
-        | F::VIDEO_DECODE_DST_KHR
-        | F::VIDEO_ENCODE_SRC_KHR
-        | F::VIDEO_ENCODE_DST_KHR;
-    if i.usage.intersects(video) {
-        i.usage = (i.usage & !video) | F::TRANSFER_SRC | F::TRANSFER_DST;
+
+impl Sharing {
+    unsafe fn read(
+        software: &Software,
+        mode: vk::SharingMode,
+        families: *const u32,
+        count: u32,
+    ) -> Self {
+        let mut families: Vec<_> = if mode == vk::SharingMode::CONCURRENT {
+            unsafe { array(families, count) }
+                .iter()
+                .map(|&f| software.native(f))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        families.sort_unstable();
+        families.dedup();
+        if families.len() < 2 {
+            families.clear();
+            return Self {
+                mode: vk::SharingMode::EXCLUSIVE,
+                families,
+            };
+        }
+        Self { mode, families }
     }
-    i.flags &= !vk::BufferCreateFlags::VIDEO_PROFILE_INDEPENDENT_KHR;
+}
+
+struct NativeImage {
+    // Points into the two below
+    info: vk::ImageCreateInfo<'static>,
+    _chain: Option<Chain>,
+    _sharing: Sharing,
+    layout: Option<(Layout, CpuAccess)>,
+}
+
+impl NativeImage {
+    /// SAFETY: valid create info that outlives the result
+    unsafe fn new(software: &Software, info: &vk::ImageCreateInfo) -> VkResult<Self> {
+        let mut native = unsafe {
+            std::mem::transmute::<vk::ImageCreateInfo<'_>, vk::ImageCreateInfo<'static>>(*info)
+        };
+        let request = Request {
+            format: info.format,
+            ty: info.image_type,
+            tiling: info.tiling,
+            usage: info.usage,
+            flags: info.flags,
+        };
+        let mut chain = None;
+        let layout = match unsafe { request.translate(software, info.p_next)? } {
+            Translated::Driver => None,
+            Translated::Ours(request, layout) => {
+                if info.mip_levels != 1
+                    || info.samples != vk::SampleCountFlagBits::TYPE_1
+                    || !(info.extent.width | info.extent.height).is_multiple_of(2)
+                {
+                    return Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED);
+                }
+                (native.tiling, native.usage, native.flags) =
+                    (request.tiling, request.usage, request.flags);
+                let without = unsafe { Chain::without(info.p_next, PROFILES) };
+                native.p_next = without.head;
+                chain = Some(without);
+                let access = if info
+                    .usage
+                    .contains(vk::ImageUsageFlags::VIDEO_ENCODE_SRC_KHR)
+                {
+                    CpuAccess::Read
+                } else {
+                    CpuAccess::Coherent
+                };
+                Some((layout, access))
+            }
+        };
+        let sharing = unsafe {
+            Sharing::read(
+                software,
+                info.sharing_mode,
+                info.p_queue_family_indices,
+                info.queue_family_index_count,
+            )
+        };
+        native.sharing_mode = sharing.mode;
+        native.queue_family_index_count = sharing.families.len() as u32;
+        native.p_queue_family_indices = sharing.families.as_ptr();
+        Ok(Self {
+            info: native,
+            _chain: chain,
+            _sharing: sharing,
+            layout,
+        })
+    }
+}
+
+struct NativeBuffer {
+    // Points into the two below
+    info: vk::BufferCreateInfo<'static>,
+    _chain: Option<Chain>,
+    _sharing: Sharing,
+    kind: BufferKind,
+}
+
+impl NativeBuffer {
+    /// SAFETY: valid create info that outlives the result
+    unsafe fn new(software: &Software, info: &vk::BufferCreateInfo) -> VkResult<Self> {
+        use vk::BufferUsageFlags as F;
+        let mut native = unsafe {
+            std::mem::transmute::<vk::BufferCreateInfo<'_>, vk::BufferCreateInfo<'static>>(*info)
+        };
+        let video = F::VIDEO_DECODE_SRC_KHR
+            | F::VIDEO_DECODE_DST_KHR
+            | F::VIDEO_ENCODE_SRC_KHR
+            | F::VIDEO_ENCODE_DST_KHR;
+        // Takes the place of the plain usage if it's there
+        let extended = unsafe { find::<vk::BufferUsageFlags2CreateInfo>(info.p_next) };
+        let usage = extended.map_or(info.usage, |e| F::from_raw(e.usage.as_raw() as u32));
+        let mut kind = BufferKind::Other;
+        let mut chain = None;
+        if usage.intersects(video) && unsafe { software.owner(info.p_next)? } == ResourceOwner::Ours
+        {
+            kind = BufferKind::Bitstream;
+            native.usage = (usage & !video) | F::TRANSFER_SRC | F::TRANSFER_DST;
+            let unwanted = [PROFILES, &[vk::BufferUsageFlags2CreateInfo::STRUCTURE_TYPE]].concat();
+            let without = unsafe { Chain::without(info.p_next, &unwanted) };
+            native.p_next = without.head;
+            chain = Some(without);
+            native.flags &= !vk::BufferCreateFlags::VIDEO_PROFILE_INDEPENDENT_KHR;
+        }
+        let sharing = unsafe {
+            Sharing::read(
+                software,
+                info.sharing_mode,
+                info.p_queue_family_indices,
+                info.queue_family_index_count,
+            )
+        };
+        native.sharing_mode = sharing.mode;
+        native.queue_family_index_count = sharing.families.len() as u32;
+        native.p_queue_family_indices = sharing.families.as_ptr();
+        Ok(Self {
+            info: native,
+            _chain: chain,
+            _sharing: sharing,
+            kind,
+        })
+    }
+}
+
+impl super::Device {
+    fn narrow_image(&self, image: vk::Image, out: &mut vk::MemoryRequirements) {
+        if let Some(image) = self.memory.images.lock().unwrap().get(&image) {
+            self.software().memory.narrow(out, image.access);
+        }
+    }
+    fn narrow_buffer(&self, buffer: vk::Buffer, out: &mut vk::MemoryRequirements) {
+        if let Some(buffer) = self.memory.buffers.lock().unwrap().get(&buffer)
+            && buffer.kind == BufferKind::Bitstream
+        {
+            self.software().memory.narrow(out, CpuAccess::Coherent);
+        }
+    }
+}
+
+pub(super) unsafe extern "system" fn image_requirements(
+    device: vk::Device,
+    image: vk::Image,
+    out: *mut vk::MemoryRequirements,
+) {
+    let d = super::device(device);
+    unsafe { (d.next.fp_v1_0().get_image_memory_requirements)(device, image, out) };
+    d.narrow_image(image, unsafe { &mut *out });
+}
+
+pub(super) unsafe extern "system" fn image_requirements2(
+    device: vk::Device,
+    info: *const vk::ImageMemoryRequirementsInfo2,
+    out: *mut vk::MemoryRequirements2,
+) {
+    let d = super::device(device);
+    unsafe { (d.next.fp_v1_1().get_image_memory_requirements2)(device, info, out) };
+    unsafe { d.narrow_image((*info).image, &mut (*out).memory_requirements) };
+}
+
+pub(super) unsafe extern "system" fn buffer_requirements(
+    device: vk::Device,
+    buffer: vk::Buffer,
+    out: *mut vk::MemoryRequirements,
+) {
+    let d = super::device(device);
+    unsafe { (d.next.fp_v1_0().get_buffer_memory_requirements)(device, buffer, out) };
+    d.narrow_buffer(buffer, unsafe { &mut *out });
+}
+
+pub(super) unsafe extern "system" fn buffer_requirements2(
+    device: vk::Device,
+    info: *const vk::BufferMemoryRequirementsInfo2,
+    out: *mut vk::MemoryRequirements2,
+) {
+    let d = super::device(device);
+    unsafe { (d.next.fp_v1_1().get_buffer_memory_requirements2)(device, info, out) };
+    unsafe { d.narrow_buffer((*info).buffer, &mut (*out).memory_requirements) };
 }
 
 pub(super) unsafe extern "system" fn device_image_requirements(
@@ -282,13 +580,48 @@ pub(super) unsafe extern "system" fn device_image_requirements(
     let d = super::device(device);
     let get = d.next.fp_v1_3().get_device_image_memory_requirements;
     let mut request = unsafe { *info };
-    let mut create = unsafe { *request.p_create_info };
-    if native_image(&mut create).is_err() {
+    let Ok(native) = (unsafe { NativeImage::new(d.software(), &*request.p_create_info) }) else {
         unsafe { (*out).memory_requirements = vk::MemoryRequirements::default() };
         return;
+    };
+    request.p_create_info = &native.info;
+    unsafe { get(device, &request, out) };
+    if let Some((_, access)) = native.layout {
+        let out = unsafe { &mut (*out).memory_requirements };
+        d.software().memory.narrow(out, access);
     }
-    request.p_create_info = &create;
-    unsafe { get(device, &request, out) }
+}
+
+pub(super) unsafe extern "system" fn device_image_sparse_requirements(
+    device: vk::Device,
+    info: *const vk::DeviceImageMemoryRequirements,
+    count: *mut u32,
+    out: *mut vk::SparseImageMemoryRequirements2,
+) {
+    let d = super::device(device);
+    let get = d.next.fp_v1_3().get_device_image_sparse_memory_requirements;
+    let mut request = unsafe { *info };
+    let Ok(native) = (unsafe { NativeImage::new(d.software(), &*request.p_create_info) }) else {
+        return unsafe { count.write(0) };
+    };
+    request.p_create_info = &native.info;
+    unsafe { get(device, &request, count, out) };
+}
+
+pub(super) unsafe extern "system" fn device_image_layout(
+    device: vk::Device,
+    info: *const vk::DeviceImageSubresourceInfo,
+    out: *mut vk::SubresourceLayout2,
+) {
+    let d = super::device(device);
+    let get = d.next.fp_v1_4().get_device_image_subresource_layout;
+    let mut request = unsafe { *info };
+    let Ok(native) = (unsafe { NativeImage::new(d.software(), &*request.p_create_info) }) else {
+        unsafe { (*out).subresource_layout = Default::default() };
+        return;
+    };
+    request.p_create_info = &native.info;
+    unsafe { get(device, &request, out) };
 }
 
 pub(super) unsafe extern "system" fn device_buffer_requirements(
@@ -299,10 +632,16 @@ pub(super) unsafe extern "system" fn device_buffer_requirements(
     let d = super::device(device);
     let get = d.next.fp_v1_3().get_device_buffer_memory_requirements;
     let mut request = unsafe { *info };
-    let mut create = unsafe { *request.p_create_info };
-    native_buffer(&mut create);
-    request.p_create_info = &create;
-    unsafe { get(device, &request, out) }
+    let Ok(native) = (unsafe { NativeBuffer::new(d.software(), &*request.p_create_info) }) else {
+        unsafe { (*out).memory_requirements = vk::MemoryRequirements::default() };
+        return;
+    };
+    request.p_create_info = &native.info;
+    unsafe { get(device, &request, out) };
+    if native.kind == BufferKind::Bitstream {
+        let out = unsafe { &mut (*out).memory_requirements };
+        d.software().memory.narrow(out, CpuAccess::Coherent);
+    }
 }
 
 pub(super) unsafe extern "system" fn create_buffer(
@@ -313,15 +652,19 @@ pub(super) unsafe extern "system" fn create_buffer(
 ) -> vk::Result {
     let d = super::device(device);
     let create = d.next.fp_v1_0().create_buffer;
-    let mut i = unsafe { *info };
-    native_buffer(&mut i);
-    let result = unsafe { create(device, &i, a, out) };
+    let native = match unsafe { NativeBuffer::new(d.software(), &*info) } {
+        Ok(native) => native,
+        Err(e) => return e,
+    };
+    let result = unsafe { create(device, &native.info, a, out) };
     if result == vk::Result::SUCCESS {
-        d.memory
-            .buffers
-            .lock()
-            .unwrap()
-            .insert(unsafe { *out }, Storage::new(i.size));
+        d.memory.buffers.lock().unwrap().insert(
+            unsafe { *out },
+            Buffer {
+                storage: Storage::new(native.info.size),
+                kind: native.kind,
+            },
+        );
     }
     result
 }
@@ -334,26 +677,14 @@ pub(super) unsafe extern "system" fn create_image(
 ) -> vk::Result {
     let d = super::device(device);
     let create = d.next.fp_v1_0().create_image;
-    let mut i = unsafe { *info };
-    let video = i.usage.intersects(super::images::video_usage());
-    if video {
-        if let Err(e) = unsafe { super::images::check_profile(i.format, i.p_next) } {
-            return e;
-        }
-        if i.mip_levels != 1
-            || i.samples != vk::SampleCountFlagBits::TYPE_1
-            || !(i.extent.width | i.extent.height).is_multiple_of(2)
-        {
-            return vk::Result::ERROR_FORMAT_NOT_SUPPORTED;
-        }
-    }
-    if let Err(e) = native_image(&mut i) {
-        return e;
-    }
-    let result = unsafe { create(device, &i, a, out) };
-    if video
-        && result == vk::Result::SUCCESS
-        && let Some(layout) = Layout::from_format(i.format)
+    let native = match unsafe { NativeImage::new(d.software(), &*info) } {
+        Ok(native) => native,
+        Err(e) => return e,
+    };
+    let i = &native.info;
+    let result = unsafe { create(device, i, a, out) };
+    if result == vk::Result::SUCCESS
+        && let Some((layout, access)) = native.layout
     {
         let image = unsafe { *out };
         let size = unsafe { d.next.get_image_memory_requirements(image) }.size;
@@ -377,6 +708,7 @@ pub(super) unsafe extern "system" fn create_image(
         d.memory.images.lock().unwrap().insert(
             image,
             Image {
+                access,
                 storage: Storage::new(size),
                 layout,
                 extent: i.extent,
@@ -396,30 +728,30 @@ pub(super) unsafe extern "system" fn create_view(
     let d = super::device(device);
     let create = d.next.fp_v1_0().create_image_view;
     let mut i = unsafe { *info };
-    let video = d.memory.images.lock().unwrap().contains_key(&i.image);
-    if !video {
+    if !d.memory.owns(i.image) {
         return unsafe { create(device, info, a, out) };
     }
-    let mut native = vk::ImageViewUsageCreateInfo::default();
-    let mut conversion;
-    if let Some(usage) = unsafe { find::<vk::ImageViewUsageCreateInfo>(i.p_next) } {
-        if usage.usage.intersects(super::images::video_usage()) {
-            native.usage =
-                (usage.usage & !super::images::video_usage()) | vk::ImageUsageFlags::SAMPLED;
-            // Keep the application chain intact; replace the usage node in a local copy
-            native.p_next = usage.p_next;
-            if let Some(ycbcr) = unsafe { find::<vk::SamplerYcbcrConversionInfo>(i.p_next) }
-                && unsafe { find::<vk::SamplerYcbcrConversionInfo>(usage.p_next) }.is_none()
-            {
-                conversion = *ycbcr;
-                conversion.p_next = native.p_next;
-                native.p_next = ptr::from_ref(&conversion).cast();
-            }
-            i.p_next = ptr::from_ref(&native).cast();
+    let conversion = unsafe { find::<vk::SamplerYcbcrConversionInfo>(i.p_next) };
+    let asked = unsafe { find::<vk::ImageViewUsageCreateInfo>(i.p_next) };
+    let video = super::images::video_usage();
+    let usage = match asked {
+        Some(asked) => asked.usage & !video,
+        None if i.subresource_range.aspect_mask != vk::ImageAspectFlags::COLOR => {
+            vk::ImageUsageFlags::empty()
         }
-    } else if i.subresource_range.aspect_mask == vk::ImageAspectFlags::COLOR {
-        native.usage = vk::ImageUsageFlags::SAMPLED;
-        native.p_next = i.p_next;
+        // Whole pictures can only be sampled through a conversion
+        None if conversion.is_some() => vk::ImageUsageFlags::SAMPLED,
+        None => vk::ImageUsageFlags::TRANSFER_SRC,
+    };
+    let chain =
+        unsafe { Chain::without(i.p_next, &[vk::ImageViewUsageCreateInfo::STRUCTURE_TYPE]) };
+    let mut native = vk::ImageViewUsageCreateInfo::default().usage(usage);
+    if asked.is_some_and(|asked| asked.usage.intersects(video)) && usage.is_empty() {
+        // The codecs only need the handle
+        native.usage = vk::ImageUsageFlags::TRANSFER_SRC;
+    }
+    if !native.usage.is_empty() {
+        native.p_next = chain.head;
         i.p_next = ptr::from_ref(&native).cast();
     }
     let result = unsafe { create(device, &i, a, out) };
@@ -497,7 +829,7 @@ pub(super) unsafe extern "system" fn destroy_buffer(
 impl Memory {
     fn bind_buffer(&self, buffer: vk::Buffer, memory: vk::DeviceMemory, offset: u64) {
         if let Some(resource) = self.buffers.lock().unwrap().get_mut(&buffer) {
-            resource.binding = self.binding(memory, offset);
+            resource.storage.binding = self.binding(memory, offset);
         }
     }
 }

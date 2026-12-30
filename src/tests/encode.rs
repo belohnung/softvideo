@@ -21,7 +21,13 @@ fn the_damn_encode_extensions_formats_and_commands_agree() {
     assert!(supports(khr::video_decode_h264::NAME) && supports(khr::video_decode_vp9::NAME));
     let features = unsafe { c.instance.get_physical_device_format_properties(pd, FORMAT) }
         .optimal_tiling_features;
-    let info = vk::PhysicalDeviceVideoFormatInfoKHR::default().image_usage(I::VIDEO_DECODE_DST_KHR);
+    let mut codec =
+        vk::VideoDecodeH264ProfileInfoKHR::default().std_profile_idc(vk::H264ProfileIdc::MAIN);
+    let profiles = [profile(vk::VideoCodecOperationFlagBitsKHR::DECODE_H264).push(&mut codec)];
+    let mut list = vk::VideoProfileListInfoKHR::default().profiles(&profiles);
+    let info = vk::PhysicalDeviceVideoFormatInfoKHR::default()
+        .image_usage(I::VIDEO_DECODE_DST_KHR)
+        .push(&mut list);
     let mut formats = [vk::VideoFormatPropertiesKHR::default()];
     unsafe {
         c.video
@@ -48,7 +54,10 @@ fn the_damn_encode_extensions_formats_and_commands_agree() {
         );
     }
     let queues = [vk::DeviceQueueCreateInfo::default()
-        .queue_family_index(1)
+        .queue_family_index(
+            c.family(vk::VideoCodecOperationFlagsKHR::DECODE_H264)
+                .unwrap(),
+        )
         .queue_priorities(&[1.])];
     let mut names = vec![khr::video_queue::NAME.as_ptr()];
     if encode {
@@ -81,13 +90,7 @@ fn the_damn_encode_extensions_formats_and_commands_agree() {
 #[ignore = "requires the Softvideo layer over Mesa lavapipe"]
 fn the_damn_encoder_needs_a_working_backend_to_create_headers() {
     let c = Client::new();
-    let queues = unsafe {
-        c.instance
-            .get_physical_device_queue_family_properties(c.physical)
-    };
-    let family = queues
-        .iter()
-        .position(|q| q.queue_flags.contains(vk::QueueFlags::VIDEO_ENCODE_KHR));
+    let family = c.family(vk::VideoCodecOperationFlagsKHR::ENCODE_H264);
     let names = [
         khr::video_queue::NAME,
         khr::video_encode_queue::NAME,
@@ -95,7 +98,7 @@ fn the_damn_encoder_needs_a_working_backend_to_create_headers() {
     ]
     .map(|s| s.as_ptr());
     let queue = [vk::DeviceQueueCreateInfo::default()
-        .queue_family_index(family.unwrap_or(0) as u32)
+        .queue_family_index(family.unwrap_or(0))
         .queue_priorities(&[1.])];
     let info = vk::DeviceCreateInfo::default()
         .queue_create_infos(&queue)
@@ -136,7 +139,7 @@ fn the_damn_encoder_needs_a_working_backend_to_create_headers() {
     );
     assert_eq!(level.preferred_rate_control_layer_count, 1);
     let info = vk::VideoSessionCreateInfoKHR::default()
-        .queue_family_index(family as u32)
+        .queue_family_index(family)
         .video_profile(&profile)
         .picture_format(FORMAT)
         .reference_picture_format(FORMAT)

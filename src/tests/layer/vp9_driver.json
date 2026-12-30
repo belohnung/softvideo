@@ -1,0 +1,11 @@
+{
+  "file_format_version": "1.2.0",
+  "layer": {
+    "name": "VK_LAYER_SOFTVIDEO_vp9_driver",
+    "type": "GLOBAL",
+    "library_path": "../../../target/vp9-driver/release/libsoftvideo.so",
+    "api_version": "1.4.0",
+    "implementation_version": "1",
+    "description": "Stands in for a driver that decodes VP9 but lacks H.264"
+  }
+}

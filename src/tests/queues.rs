@@ -29,8 +29,9 @@ fn the_damn_video_queue_keeps_real_compute_and_native_features() -> lye::VkResul
         assert_eq!(vp9.video_decode_vp9, vk::TRUE);
         assert_eq!(maintenance.video_maintenance1, vk::TRUE);
 
+        let family = c.family(Ops::DECODE_H264).unwrap();
         let queue = [vk::DeviceQueueCreateInfo::default()
-            .queue_family_index(1)
+            .queue_family_index(family)
             .queue_priorities(&[1.])];
         let names = [
             khr::video_queue::NAME,
@@ -50,8 +51,8 @@ fn the_damn_video_queue_keeps_real_compute_and_native_features() -> lye::VkResul
         assert!(has(c"vkCmdDispatch") && has(c"vkCmdDecodeVideoKHR"));
         assert!(!has(c"vkCmdEncodeVideoKHR"));
         assert_eq!(
-            dev.get_device_queue(1, 0),
-            dev.get_device_queue2(&vk::DeviceQueueInfo2::default().queue_family_index(1))
+            dev.get_device_queue(family, 0),
+            dev.get_device_queue2(&vk::DeviceQueueInfo2::default().queue_family_index(family))
         );
         dev.destroy_device(None);
     }
@@ -60,49 +61,9 @@ fn the_damn_video_queue_keeps_real_compute_and_native_features() -> lye::VkResul
 
 #[test]
 #[ignore = "requires the Softvideo layer over Mesa lavapipe"]
-fn only_the_damn_video_family_accepts_its_advertised_profiles() -> lye::VkResult<()> {
+fn each_damn_video_family_accepts_its_advertised_profiles() -> lye::VkResult<()> {
     let c = Client::new();
     let pd = c.physical;
-    let mut ops = Ops::DECODE_H264 | Ops::DECODE_VP9;
-    let mut flags = Q::COMPUTE | Q::TRANSFER | Q::VIDEO_DECODE_KHR;
-    if crate::encode::available() {
-        ops |= Ops::ENCODE_H264;
-        flags |= Q::VIDEO_ENCODE_KHR;
-    }
-    let queues = unsafe { c.instance.get_physical_device_queue_family_properties(pd) };
-    assert_eq!(queues.len(), 2);
-    assert!(
-        queues[0]
-            .queue_flags
-            .contains(Q::GRAPHICS | Q::COMPUTE | Q::TRANSFER)
-    );
-    assert!(
-        !queues[0]
-            .queue_flags
-            .intersects(Q::VIDEO_DECODE_KHR | Q::VIDEO_ENCODE_KHR)
-    );
-    assert_eq!(queues[1].queue_flags, flags);
-    assert_eq!(
-        unsafe {
-            c.instance
-                .get_physical_device_queue_family_properties2_len(pd)
-        },
-        queues.len()
-    );
-    let mut video = vec![vk::QueueFamilyVideoPropertiesKHR::default(); queues.len()];
-    let mut status = vec![vk::QueueFamilyQueryResultStatusPropertiesKHR::default(); queues.len()];
-    let mut props: Vec<_> = video
-        .iter_mut()
-        .zip(&mut status)
-        .map(|(v, s)| vk::QueueFamilyProperties2::default().push(v).push(s))
-        .collect();
-    unsafe {
-        c.instance
-            .get_physical_device_queue_family_properties2(pd, &mut props)
-    };
-    for (queue, props) in queues.iter().zip(props) {
-        assert_eq!(*queue, props.queue_family_properties);
-    }
     let mut decode =
         vk::VideoDecodeH264ProfileInfoKHR::default().std_profile_idc(vk::H264ProfileIdc::MAIN);
     let mut vp9 = vk::VideoDecodeVP9ProfileInfoKHR::default().std_profile(vk::VP9Profile::TYPE_0);
@@ -113,17 +74,64 @@ fn only_the_damn_video_family_accepts_its_advertised_profiles() -> lye::VkResult
         profile(Op::DECODE_H264).push(&mut decode),
         profile(Op::DECODE_VP9).push(&mut vp9),
     ];
+    let mut expected = Ops::DECODE_H264 | Ops::DECODE_VP9;
     if crate::encode::available() {
         profiles.push(profile(Op::ENCODE_H264).push(&mut encode));
+        expected |= Ops::ENCODE_H264;
     }
+
+    let families = c.families();
+    let (graphics, codecs) = families[0];
+    assert!(
+        graphics
+            .queue_flags
+            .contains(Q::GRAPHICS | Q::COMPUTE | Q::TRANSFER)
+    );
+    assert!(codecs.is_empty());
+    assert_eq!(
+        unsafe { c.instance.get_physical_device_queue_family_properties(pd) },
+        families.iter().map(|(f, _)| *f).collect::<Vec<_>>()
+    );
+    let mut offered = Ops::NONE;
+    for (family, codecs) in &families {
+        assert!(!offered.intersects(*codecs), "one family per codec");
+        offered |= *codecs;
+        let flags = family.queue_flags;
+        assert_eq!(
+            flags.contains(Q::VIDEO_DECODE_KHR),
+            codecs.intersects(Ops::DECODE_H264 | Ops::DECODE_VP9)
+        );
+        assert_eq!(
+            flags.contains(Q::VIDEO_ENCODE_KHR),
+            codecs.intersects(Ops::ENCODE_H264)
+        );
+        if !codecs.is_empty() {
+            assert!(flags.contains(Q::COMPUTE | Q::TRANSFER) && !flags.contains(Q::GRAPHICS));
+            assert_eq!(family.queue_count, 1);
+        }
+    }
+    assert_eq!(offered, expected);
+
+    let mut status = vec![vk::QueueFamilyQueryResultStatusPropertiesKHR::default(); families.len()];
+    let mut props: Vec<_> = status
+        .iter_mut()
+        .map(|s| vk::QueueFamilyProperties2::default().push(s))
+        .collect();
+    unsafe {
+        c.instance
+            .get_physical_device_queue_family_properties2(pd, &mut props)
+    };
+
     let names = crate::layer::video_extensions()
         .map(|(name, _)| name.as_ptr())
         .collect::<Vec<_>>();
-    let requested = [0, 1].map(|i| {
-        vk::DeviceQueueCreateInfo::default()
-            .queue_family_index(i)
-            .queue_priorities(&[1.])
-    });
+    let requested: Vec<_> = (0..families.len() as u32)
+        .map(|i| {
+            vk::DeviceQueueCreateInfo::default()
+                .queue_family_index(i)
+                .queue_priorities(&[1.])
+        })
+        .collect();
     let mut vp9 = vk::PhysicalDeviceVideoDecodeVP9FeaturesKHR::default().video_decode_vp9(true);
     let info = vk::DeviceCreateInfo::default()
         .queue_create_infos(&requested)
@@ -132,12 +140,10 @@ fn only_the_damn_video_family_accepts_its_advertised_profiles() -> lye::VkResult
     let device = unsafe { c.instance.create_device(pd, &info, None)? };
     let sessions = khr::video_queue::Device::load(&c.instance, &device);
     let format = vk::Format::G8_B8R8_2PLANE_420_UNORM;
-    for (index, ops) in [Ops::NONE, ops].into_iter().enumerate() {
-        assert_eq!(queues[index].queue_count, 1);
-        assert_eq!(video[index].video_codec_operations, ops);
+    for (index, (_, codecs)) in families.iter().enumerate() {
         assert_eq!(
             status[index].query_result_status_support == vk::TRUE,
-            !ops.is_empty()
+            !codecs.is_empty()
         );
         for p in &profiles {
             let mut caps = vk::VideoCapabilitiesKHR::default();
@@ -158,7 +164,7 @@ fn only_the_damn_video_family_accepts_its_advertised_profiles() -> lye::VkResult
                 .max_active_reference_pictures(1)
                 .std_header_version(&caps.std_header_version);
             let result = unsafe { sessions.create_video_session(&info, None) };
-            if ops.contains(Ops::from_raw(p.video_codec_operation.as_raw())) {
+            if codecs.contains(Ops::from_raw(p.video_codec_operation.as_raw())) {
                 let session = result?;
                 unsafe { sessions.destroy_video_session(session, None) };
             } else {

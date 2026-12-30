@@ -2,7 +2,7 @@
 
 use crate::{
     abi::{Object, find},
-    layer::Memory,
+    layer::{Memory, Software},
     memory::Bitstream,
 };
 use lye::{VkResult, vk};
@@ -35,6 +35,18 @@ pub struct Pool {
 
 impl Object for vk::QueryPool {
     type Data = Pool;
+}
+
+/// Whether a pool is for one of our codecs, which its profile names. The driver has no codecs of its
+/// own where a pool names none.
+pub(crate) unsafe fn is_ours(info: &vk::QueryPoolCreateInfo, software: &Software) -> bool {
+    matches!(
+        info.query_type,
+        vk::QueryType::RESULT_STATUS_ONLY_KHR | vk::QueryType::VIDEO_ENCODE_FEEDBACK_KHR
+    ) && match unsafe { find::<vk::VideoProfileInfoKHR>(info.p_next) } {
+        Some(profile) => software.owns(profile),
+        None => !software.driver_has_codecs(),
+    }
 }
 
 pub unsafe fn create(info: &vk::QueryPoolCreateInfo) -> VkResult<vk::QueryPool> {

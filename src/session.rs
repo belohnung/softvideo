@@ -1,6 +1,6 @@
 //! Vulkan session objects and the owned subset of each picture needed at submit time
 
-use crate::abi::{Allocator, Object, array, fill, find};
+use crate::abi::{Object, array, fill, find};
 use crate::{
     decode_h264,
     encode::{Encoder, Frame, Prefix, Rate},
@@ -75,34 +75,6 @@ impl Session {
     }
 }
 
-pub unsafe extern "system" fn destroy(_: vk::Device, session: vk::VideoSessionKHR, _: Allocator) {
-    unsafe { session.destroy() };
-}
-
-// Codecs allocate their own working memory
-pub unsafe extern "system" fn requirements(
-    _: vk::Device,
-    _: vk::VideoSessionKHR,
-    count: *mut u32,
-    _: *mut vk::VideoSessionMemoryRequirementsKHR,
-) -> vk::Result {
-    unsafe { count.write(0) };
-    vk::Result::SUCCESS
-}
-
-pub unsafe extern "system" fn bind(
-    _: vk::Device,
-    _: vk::VideoSessionKHR,
-    count: u32,
-    _: *const vk::BindVideoSessionMemoryInfoKHR,
-) -> vk::Result {
-    if count == 0 {
-        vk::Result::SUCCESS
-    } else {
-        vk::Result::ERROR_VALIDATION_FAILED_EXT
-    }
-}
-
 pub enum Parameters {
     Encode(Mutex<Encoder>),
     Decode(Mutex<decode_h264::Parameters>),
@@ -125,7 +97,7 @@ unsafe fn add(
 }
 
 impl Parameters {
-    unsafe fn new(i: &vk::VideoSessionParametersCreateInfoKHR) -> VkResult<Self> {
+    pub unsafe fn new(i: &vk::VideoSessionParametersCreateInfoKHR) -> VkResult<Self> {
         let session = unsafe { i.video_session.get() };
         let template = i.video_session_parameters_template;
         match session.profile {
@@ -176,30 +148,15 @@ impl Parameters {
     }
 }
 
-pub unsafe extern "system" fn create_parameters(
-    _: vk::Device,
-    info: *const vk::VideoSessionParametersCreateInfoKHR,
-    _: Allocator,
-    out: *mut vk::VideoSessionParametersKHR,
-) -> vk::Result {
-    let params = match unsafe { Parameters::new(&*info) } {
-        Ok(p) => p,
-        Err(e) => return e,
-    };
-    unsafe { out.write(vk::VideoSessionParametersKHR::allocate(params)) };
-    vk::Result::SUCCESS
-}
-
-pub unsafe extern "system" fn update_parameters(
-    _: vk::Device,
+pub unsafe fn update_parameters(
     params: vk::VideoSessionParametersKHR,
-    info: *const vk::VideoSessionParametersUpdateInfoKHR,
+    info: &vk::VideoSessionParametersUpdateInfoKHR,
 ) -> vk::Result {
     let Parameters::Decode(sets) = (unsafe { params.get() }) else {
         return UNSUPPORTED;
     };
     let Some(update) =
-        (unsafe { find::<vk::VideoDecodeH264SessionParametersAddInfoKHR>((*info).p_next) })
+        (unsafe { find::<vk::VideoDecodeH264SessionParametersAddInfoKHR>(info.p_next) })
     else {
         return INVALID;
     };
@@ -209,22 +166,12 @@ pub unsafe extern "system" fn update_parameters(
     }
 }
 
-pub unsafe extern "system" fn destroy_parameters(
-    _: vk::Device,
-    params: vk::VideoSessionParametersKHR,
-    _: Allocator,
-) {
-    unsafe { params.destroy() };
-}
-
-pub unsafe extern "system" fn encoded_parameters(
-    _: vk::Device,
-    info: *const vk::VideoEncodeSessionParametersGetInfoKHR,
+pub unsafe fn encoded_parameters(
+    i: &vk::VideoEncodeSessionParametersGetInfoKHR,
     feedback: *mut vk::VideoEncodeSessionParametersFeedbackInfoKHR,
     size: *mut usize,
     out: *mut c_void,
 ) -> vk::Result {
-    let i = unsafe { &*info };
     let Parameters::Encode(encoder) = (unsafe { i.video_session_parameters.get() }) else {
         return UNSUPPORTED;
     };

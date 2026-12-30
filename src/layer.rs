@@ -7,20 +7,22 @@ mod images;
 mod loader;
 mod memory;
 mod queues;
+mod sessions;
 mod submit;
 
 use crate::{
     abi::{Allocator, array, find},
-    profile, session,
+    profile,
 };
 pub(crate) use extensions::video_extensions;
-use lye::{Handle, TaggedStructure, khr, vk};
+use lye::{Handle, TaggedStructure, ext, khr, vk};
 pub(crate) use memory::Memory;
 use std::{
     collections::HashMap,
-    ffi::{CStr, c_char},
+    ffi::{CStr, c_char, c_void},
     sync::{Arc, LazyLock, RwLock},
 };
+use vk::{QueueFlags as Q, VideoCodecOperationFlagsKHR as Ops};
 
 type Registry<T> = LazyLock<RwLock<HashMap<usize, Arc<T>>>>;
 static INSTANCES: Registry<Instance> = LazyLock::new(Default::default);
@@ -42,48 +44,128 @@ struct Instance {
     proc: vk::PFN_vkGetInstanceProcAddr,
     physical: Option<vk::PFN_vkGetInstanceProcAddr>,
     next: lye::Instance,
-    backend: Backend,
+    video: khr::video_queue::InstanceFn,
+    encode: khr::video_encode_queue::InstanceFn,
+    api: u32,
+    backends: RwLock<HashMap<vk::PhysicalDevice, Backend>>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+impl Instance {
+    fn backend(&self, pd: vk::PhysicalDevice) -> Backend {
+        if let Some(&backend) = self.backends.read().unwrap().get(&pd) {
+            return backend;
+        }
+        let backend = if self.api >= vk::API_VERSION_1_3 {
+            unsafe { Backend::detect(&self.next, pd) }
+        } else {
+            Backend::Native
+        };
+        self.backends.write().unwrap().insert(pd, backend);
+        backend
+    }
+}
+
+#[derive(Clone, Copy)]
 enum Backend {
+    /// The driver has every codec, or can't take pictures from the CPU
     Native,
-    Lavapipe,
+    Software(Software),
+}
+
+/// The codecs a driver lacks, on one queue family after its own
+#[derive(Clone, Copy)]
+pub(crate) struct Software {
+    codecs: Ops,
+    /// The driver's own codecs; its families, sessions and pictures stay its own
+    driver: Ops,
+    family: u32,
+    /// The driver's family that runs our queue's barriers, copies and shaders
+    backing: u32,
+    memory: memory::Types,
 }
 
 impl Backend {
-    // Instance lookups also return device commands; keep native video handles out of Softvideo
-    unsafe fn detect(next: &lye::Instance) -> Self {
-        let Ok(devices) = (unsafe { next.enumerate_physical_devices() }) else {
+    unsafe fn detect(next: &lye::Instance, pd: vk::PhysicalDevice) -> Self {
+        let props = unsafe { next.get_physical_device_properties(pd) };
+        if props.api_version < vk::API_VERSION_1_3 || unsafe { misplaces_chroma(next, pd) } {
             return Self::Native;
-        };
-        let &[pd] = devices.as_slice() else {
-            return Self::Native;
-        };
-        let mut driver = vk::PhysicalDeviceDriverProperties::default();
-        let mut props = vk::PhysicalDeviceProperties2::default().push(&mut driver);
-        unsafe { next.get_physical_device_properties2(pd, &mut props) };
-        if props.properties.api_version >= vk::API_VERSION_1_3
-            && driver.driver_id == vk::DriverId::MESA_LLVMPIPE
-            && matches!(unsafe {next.get_physical_device_queue_family_properties(pd)}.as_slice(), [q] if q.queue_count >= 2)
-        {
-            Self::Lavapipe
-        } else {
-            Self::Native
+        }
+        let (families, driver) = unsafe { queues::driver(next, pd) };
+        let codecs = profile::operations() & !driver;
+        // Compute families can also transfer; one without graphics keeps clear of the display
+        let compute = |f: &vk::QueueFamilyProperties| f.queue_flags.contains(Q::COMPUTE);
+        let backing = families
+            .iter()
+            .position(|f| compute(f) && !f.queue_flags.contains(Q::GRAPHICS))
+            .or_else(|| families.iter().position(compute));
+        match backing {
+            Some(backing) if !codecs.is_empty() && unsafe { images::reachable(next, pd) } => {
+                Self::Software(Software {
+                    codecs,
+                    driver,
+                    family: families.len() as u32,
+                    backing: backing as u32,
+                    memory: unsafe { memory::Types::read(next, pd) },
+                })
+            }
+            _ => Self::Native,
         }
     }
+}
+
+/// Lavapipe says that both planes of a picture start at 0 before Mesa 26.1
+unsafe fn misplaces_chroma(next: &lye::Instance, pd: vk::PhysicalDevice) -> bool {
+    let mut driver = vk::PhysicalDeviceDriverProperties::default();
+    let mut props = vk::PhysicalDeviceProperties2::default().push(&mut driver);
+    unsafe { next.get_physical_device_properties2(pd, &mut props) };
+    props.properties.driver_version < vk::make_api_version(0, 26, 1, 0)
+        && driver.driver_id == vk::DriverId::MESA_LLVMPIPE
 }
 
 struct Device {
     proc: vk::PFN_vkGetDeviceProcAddr,
     next: lye::Device,
     backend: Backend,
+    driver: DriverFn,
     video: Vec<&'static CStr>,
     memory: Arc<Memory>,
     commands: commands::Commands,
     queues: submit::Queues,
+    sessions: sessions::Sessions,
 }
+
+/// The driver's own versions of what this layer answers for its objects
+struct DriverFn {
+    video: khr::video_queue::DeviceFn,
+    decode: khr::video_decode_queue::DeviceFn,
+    encode: khr::video_encode_queue::DeviceFn,
+    present: khr::swapchain::DeviceFn,
+    debug: ext::debug_utils::DeviceFn,
+    semaphore_fd: khr::external_semaphore_fd::DeviceFn,
+    fence_fd: khr::external_fence_fd::DeviceFn,
+}
+
+impl DriverFn {
+    fn load(mut proc: impl FnMut(&CStr) -> *const c_void) -> Self {
+        Self {
+            video: khr::video_queue::DeviceFn::load(&mut proc),
+            decode: khr::video_decode_queue::DeviceFn::load(&mut proc),
+            encode: khr::video_encode_queue::DeviceFn::load(&mut proc),
+            present: khr::swapchain::DeviceFn::load(&mut proc),
+            debug: ext::debug_utils::DeviceFn::load(&mut proc),
+            semaphore_fd: khr::external_semaphore_fd::DeviceFn::load(&mut proc),
+            fence_fd: khr::external_fence_fd::DeviceFn::load(&mut proc),
+        }
+    }
+}
+
 impl Device {
+    fn software(&self) -> &Software {
+        match &self.backend {
+            Backend::Software(software) => software,
+            Backend::Native => unreachable!("only devices with software codecs are intercepted"),
+        }
+    }
     fn video_enabled(&self) -> bool {
         self.video.contains(&khr::video_queue::NAME)
     }
@@ -122,15 +204,19 @@ unsafe extern "system" fn create_instance(
         };
         let api = unsafe { (*info).p_application_info.as_ref() }
             .map_or(vk::API_VERSION_1_0, |app| app.api_version);
-        let backend = if api >= vk::API_VERSION_1_3 {
-            unsafe { Backend::detect(&next) }
-        } else {
-            Backend::Native
+        let load = |name: &CStr| unsafe {
+            std::mem::transmute::<vk::PFN_vkVoidFunction, *const c_void>(proc(
+                handle,
+                name.as_ptr(),
+            ))
         };
         let state = Instance {
             proc,
             physical,
-            backend,
+            video: khr::video_queue::InstanceFn::load(load),
+            encode: khr::video_encode_queue::InstanceFn::load(load),
+            api,
+            backends: RwLock::default(),
             next,
         };
         INSTANCES
@@ -170,9 +256,13 @@ unsafe extern "system" fn create_device(
     let mut video = Vec::new();
     let mut timeline =
         vk::PhysicalDeviceTimelineSemaphoreFeatures::default().timeline_semaphore(true);
-    let priorities;
-    let queues;
-    if i.backend == Backend::Lavapipe {
+    let backend = i.backend(pd);
+    let mut plan = queues::Plan::default();
+    if let Backend::Software(software) = backend {
+        let driver = match unsafe { i.next.enumerate_device_extension_properties(pd, None) } {
+            Ok(list) => list,
+            Err(e) => return e,
+        };
         for &p in unsafe {
             array(
                 request.pp_enabled_extension_names,
@@ -180,21 +270,21 @@ unsafe extern "system" fn create_device(
             )
         } {
             let name = unsafe { CStr::from_ptr(p) };
-            if let Some((owned, _)) = video_extensions().find(|&(n, _)| n == name) {
+            let ours = software.extensions().find(|&(n, _)| n == name);
+            if let Some((owned, _)) = ours {
                 video.push(owned);
-            } else {
+            }
+            if ours.is_none() || extensions::contains(&driver, name) {
                 native.push(p);
             }
         }
-        priorities = match unsafe { queues::priorities(&request) } {
-            Ok(v) => v,
-            Err(e) => return e,
-        };
-        queues = [vk::DeviceQueueCreateInfo::default().queue_priorities(&priorities)];
+        let families = unsafe { i.next.get_physical_device_queue_family_properties(pd) };
+        plan = unsafe { queues::Plan::new(&request, &software, &families) };
         request = request
-            .queue_create_infos(&queues)
+            .queue_create_infos(plan.requests())
             .enabled_extension_names(&native);
-        if video.contains(&khr::video_queue::NAME)
+        // Our queue needs them, and so do the driver's once they copy our query results
+        if (plan.queue().is_some() || video.contains(&khr::video_queue::NAME))
             && unsafe { find::<vk::PhysicalDeviceTimelineSemaphoreFeatures>(request.p_next) }
                 .is_none()
             && unsafe { find::<vk::PhysicalDeviceVulkan12Features>(request.p_next) }.is_none()
@@ -213,14 +303,27 @@ unsafe extern "system" fn create_device(
             handle,
         )
     };
+    let driver = DriverFn::load(|name| unsafe {
+        std::mem::transmute::<vk::PFN_vkVoidFunction, *const c_void>(proc(handle, name.as_ptr()))
+    });
+    let memory = Arc::<Memory>::default();
+    let queues = match unsafe { submit::Queues::new(&next, plan.queue(), memory.clone()) } {
+        Ok(queues) => queues,
+        Err(e) => {
+            unsafe { next.destroy_device(alloc.as_ref()) };
+            return e;
+        }
+    };
     let state = Device {
         proc,
         next,
-        backend: i.backend,
+        backend,
+        driver,
         video,
-        memory: Arc::default(),
+        memory,
         commands: Default::default(),
-        queues: Default::default(),
+        queues,
+        sessions: Default::default(),
     };
     DEVICES
         .write()
@@ -231,7 +334,8 @@ unsafe extern "system" fn create_device(
 
 unsafe extern "system" fn destroy_device(handle: vk::Device, alloc: Allocator) {
     let d = DEVICES.write().unwrap().remove(&key(handle)).unwrap();
-    unsafe { d.queues.shutdown() };
+    let d = Arc::into_inner(d).expect("no other call uses a device while it's destroyed");
+    d.queues.shutdown();
     unsafe { (d.next.fp_v1_0().destroy_device)(handle, alloc) };
 }
 
@@ -264,14 +368,14 @@ unsafe extern "system" fn instance_proc(
         PFN_vkDestroyDevice => destroy_device,
     );
     let i = instance(handle);
-    if i.backend == Backend::Lavapipe
-        && let Some(f) = physical_entry(name)
-            .or_else(|| native_entry(name))
-            .or_else(|| video_entry(name, |s| video_extensions().any(|(n, _)| n == s)))
-    {
-        return Some(f);
+    let next = unsafe { (i.proc)(handle, p) };
+    if i.api < vk::API_VERSION_1_3 {
+        return next;
     }
-    unsafe { (i.proc)(handle, p) }
+    video_physical_entry(name)
+        .or_else(|| video_entry(name, |s| video_extensions().any(|(n, _)| n == s)))
+        .or_else(|| next.and(physical_entry(name).or_else(|| native_entry(name))))
+        .or(next)
 }
 
 unsafe extern "system" fn physical_proc(
@@ -280,12 +384,13 @@ unsafe extern "system" fn physical_proc(
 ) -> vk::PFN_vkVoidFunction {
     let name = unsafe { CStr::from_ptr(p) }.to_bytes();
     let i = instance(handle);
-    if i.backend == Backend::Lavapipe
-        && let Some(f) = physical_entry(name)
-    {
-        return Some(f);
+    let next = i.physical.and_then(|get| unsafe { get(handle, p) });
+    if i.api < vk::API_VERSION_1_3 {
+        return next;
     }
-    unsafe { (i.physical?)(handle, p) }
+    video_physical_entry(name)
+        .or_else(|| next.and(physical_entry(name)))
+        .or(next)
 }
 
 fn physical_entry(name: &[u8]) -> vk::PFN_vkVoidFunction {
@@ -302,12 +407,20 @@ fn physical_entry(name: &[u8]) -> vk::PFN_vkVoidFunction {
         PFN_vkGetPhysicalDeviceImageFormatProperties => images::image_format,
         PFN_vkGetPhysicalDeviceImageFormatProperties2 => images::image_format2,
         PFN_vkGetPhysicalDeviceImageFormatProperties2KHR => images::image_format2,
-        PFN_vkGetPhysicalDeviceVideoCapabilitiesKHR => profile::capabilities,
-        PFN_vkGetPhysicalDeviceVideoFormatPropertiesKHR => profile::formats,
+        PFN_vkGetPhysicalDeviceSurfaceSupportKHR => queues::surface_support,
+        PFN_vkGetPhysicalDeviceWaylandPresentationSupportKHR => queues::wayland_support,
+        PFN_vkGetPhysicalDeviceXcbPresentationSupportKHR => queues::xcb_support,
+        PFN_vkGetPhysicalDeviceXlibPresentationSupportKHR => queues::xlib_support,
     );
-    if crate::encode::available() {
-        lookup!(name, PFN_vkGetPhysicalDeviceVideoEncodeQualityLevelPropertiesKHR => profile::quality);
-    }
+    None
+}
+
+fn video_physical_entry(name: &[u8]) -> vk::PFN_vkVoidFunction {
+    lookup!(name,
+        PFN_vkGetPhysicalDeviceVideoCapabilitiesKHR => extensions::video_capabilities,
+        PFN_vkGetPhysicalDeviceVideoFormatPropertiesKHR => images::video_formats,
+        PFN_vkGetPhysicalDeviceVideoEncodeQualityLevelPropertiesKHR => extensions::encode_quality,
+    );
     None
 }
 
@@ -322,18 +435,14 @@ unsafe extern "system" fn device_proc(
     }
     let d = device(handle);
     lookup!(name, PFN_vkDestroyDevice => destroy_device);
-    if d.backend == Backend::Lavapipe
-        && let Some(f) = video_entry(name, |s| d.video.contains(&s))
-    {
+    let Backend::Software(_) = d.backend else {
+        return unsafe { (d.proc)(handle, p) };
+    };
+    if let Some(f) = video_entry(name, |s| d.video.contains(&s)) {
         return Some(f);
     }
     let native = unsafe { (d.proc)(handle, p) }?;
-    if d.backend == Backend::Lavapipe
-        && let Some(f) = native_entry(name)
-    {
-        return Some(f);
-    }
-    Some(native)
+    native_entry(name).or(Some(native))
 }
 
 fn native_entry(name: &[u8]) -> vk::PFN_vkVoidFunction {
@@ -344,6 +453,19 @@ fn native_entry(name: &[u8]) -> vk::PFN_vkVoidFunction {
         PFN_vkQueueSubmit => submit::submit,
         PFN_vkQueueSubmit2 => submit::submit2,
         PFN_vkQueueSubmit2KHR => submit::submit2,
+        PFN_vkQueueWaitIdle => submit::wait_idle,
+        PFN_vkDeviceWaitIdle => submit::device_wait_idle,
+        PFN_vkQueueBindSparse => submit::bind_sparse,
+        PFN_vkQueuePresentKHR => submit::present,
+        PFN_vkQueueBeginDebugUtilsLabelEXT => submit::begin_label,
+        PFN_vkQueueEndDebugUtilsLabelEXT => submit::end_label,
+        PFN_vkQueueInsertDebugUtilsLabelEXT => submit::insert_label,
+        PFN_vkSetDebugUtilsObjectNameEXT => submit::name_object,
+        PFN_vkSetDebugUtilsObjectTagEXT => submit::tag_object,
+        PFN_vkGetSemaphoreFdKHR => submit::semaphore_fd,
+        PFN_vkGetFenceFdKHR => submit::fence_fd,
+        PFN_vkCreateSemaphore => submit::create_semaphore,
+        PFN_vkDestroySemaphore => submit::destroy_semaphore,
         PFN_vkDestroyCommandPool => commands::destroy_pool,
         PFN_vkAllocateCommandBuffers => commands::allocate,
         PFN_vkFreeCommandBuffers => commands::free,
@@ -381,7 +503,17 @@ fn native_entry(name: &[u8]) -> vk::PFN_vkVoidFunction {
         PFN_vkBindImageMemory => memory::bind_image,
         PFN_vkBindImageMemory2 => memory::bind_images,
         PFN_vkBindImageMemory2KHR => memory::bind_images,
+        PFN_vkGetImageMemoryRequirements => memory::image_requirements,
+        PFN_vkGetImageMemoryRequirements2 => memory::image_requirements2,
+        PFN_vkGetImageMemoryRequirements2KHR => memory::image_requirements2,
+        PFN_vkGetBufferMemoryRequirements => memory::buffer_requirements,
+        PFN_vkGetBufferMemoryRequirements2 => memory::buffer_requirements2,
+        PFN_vkGetBufferMemoryRequirements2KHR => memory::buffer_requirements2,
         PFN_vkGetDeviceImageMemoryRequirements => memory::device_image_requirements,
+        PFN_vkGetDeviceImageSparseMemoryRequirements => memory::device_image_sparse_requirements,
+        PFN_vkGetDeviceImageSparseMemoryRequirementsKHR => memory::device_image_sparse_requirements,
+        PFN_vkGetDeviceImageSubresourceLayout => memory::device_image_layout,
+        PFN_vkGetDeviceImageSubresourceLayoutKHR => memory::device_image_layout,
         PFN_vkGetDeviceImageMemoryRequirementsKHR => memory::device_image_requirements,
         PFN_vkGetDeviceBufferMemoryRequirements => memory::device_buffer_requirements,
         PFN_vkGetDeviceBufferMemoryRequirementsKHR => memory::device_buffer_requirements,
@@ -395,13 +527,13 @@ fn video_entry(name: &[u8], enabled: impl Fn(&CStr) -> bool) -> vk::PFN_vkVoidFu
             PFN_vkCmdBeginVideoCodingKHR => commands::begin_video,
             PFN_vkCmdEndVideoCodingKHR => commands::end_video,
             PFN_vkCmdControlVideoCodingKHR => commands::control,
-            PFN_vkCreateVideoSessionKHR => queues::session,
-            PFN_vkDestroyVideoSessionKHR => session::destroy,
-            PFN_vkGetVideoSessionMemoryRequirementsKHR => session::requirements,
-            PFN_vkBindVideoSessionMemoryKHR => session::bind,
-            PFN_vkCreateVideoSessionParametersKHR => session::create_parameters,
-            PFN_vkUpdateVideoSessionParametersKHR => session::update_parameters,
-            PFN_vkDestroyVideoSessionParametersKHR => session::destroy_parameters,
+            PFN_vkCreateVideoSessionKHR => sessions::create,
+            PFN_vkDestroyVideoSessionKHR => sessions::destroy,
+            PFN_vkGetVideoSessionMemoryRequirementsKHR => sessions::requirements,
+            PFN_vkBindVideoSessionMemoryKHR => sessions::bind,
+            PFN_vkCreateVideoSessionParametersKHR => sessions::create_parameters,
+            PFN_vkUpdateVideoSessionParametersKHR => sessions::update_parameters,
+            PFN_vkDestroyVideoSessionParametersKHR => sessions::destroy_parameters,
         );
     }
     if enabled(khr::video_decode_queue::NAME) {
@@ -410,7 +542,7 @@ fn video_entry(name: &[u8], enabled: impl Fn(&CStr) -> bool) -> vk::PFN_vkVoidFu
     if enabled(khr::video_encode_queue::NAME) {
         lookup!(name,
             PFN_vkCmdEncodeVideoKHR => commands::encode,
-            PFN_vkGetEncodedVideoSessionParametersKHR => session::encoded_parameters,
+            PFN_vkGetEncodedVideoSessionParametersKHR => sessions::encoded_parameters,
         );
     }
     None
