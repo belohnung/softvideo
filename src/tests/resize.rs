@@ -151,7 +151,13 @@ fn legacy_decode_waits_for_both_damn_semaphores() -> lye::VkResult<()> {
                 .value(7),
         )?;
         dev.wait_for_fences(&[test.fence], true, u64::MAX)?;
-        assert_eq!(dev.get_semaphore_counter_value(timeline)?, 8);
+        // Lavapipe signals the fence before the timeline, so the fence alone doesn't promise the 8
+        dev.wait_semaphores(
+            &vk::SemaphoreWaitInfo::default()
+                .semaphores(&semaphores[1..])
+                .values(&[8]),
+            u64::MAX,
+        )?;
         assert_eq!(
             test.mapped.add(128).cast::<i32>().read_unaligned(),
             vk::QueryResultStatusKHR::COMPLETE.as_raw()
